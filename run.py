@@ -58,6 +58,15 @@ def main() -> int:
 
     config.ensure_dirs()
 
+    # Windows 任务栏分组/图标：使用独立的 AppUserModelID，避免任务栏显示 Python 解释器图标
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("LiveSub.Desktop.0.1")
+        except Exception:
+            pass
+
     app = QApplication(sys.argv)
     app.setApplicationName("LiveSub")
     app.setApplicationDisplayName("LiveSub")

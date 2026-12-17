@@ -53,7 +53,16 @@ def _fmt_size(n: float) -> str:
 
 
 def _app_icon() -> QIcon:
-    """用代码画一个简洁的应用图标：深底 + 青色字幕横线。"""
+    """应用图标：优先使用 assets/icon.ico（多尺寸，Windows 任务栏/托盘/标题栏清晰），
+    找不到资源时退回用代码画的同款图标（深底 + 两行字幕横线：原文 + 青色译文）。"""
+    for icon_path in (
+        Path(__file__).resolve().parent.parent / "assets" / "icon.ico",
+        Path(config.app_dir()) / "assets" / "icon.ico",
+    ):
+        if icon_path.exists():
+            icon = QIcon(str(icon_path))
+            if not icon.isNull():
+                return icon
     pm = QPixmap(64, 64)
     pm.fill(Qt.transparent)
     p = QPainter(pm)
@@ -145,7 +154,11 @@ class AboutDialog(QDialog):
         lay.setSpacing(10)
 
         head = QHBoxLayout()
-        head.setSpacing(8)
+        head.setSpacing(10)
+        icon_lbl = QLabel()
+        icon_lbl.setPixmap(_app_icon().pixmap(40, 40))
+        icon_lbl.setFixedSize(40, 40)
+        head.addWidget(icon_lbl)
         name = QLabel("LiveSub"); name.setObjectName("aboutTitle")
         ver = QLabel(f"v{config.APP_VERSION}"); ver.setObjectName("aboutVersion")
         head.addWidget(name)
