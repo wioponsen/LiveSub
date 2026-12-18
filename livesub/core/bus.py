@@ -25,6 +25,7 @@ class AppController(QObject):
     progress = Signal(str)        # 模型加载进度文本
     download_progress = Signal(object)  # 模型下载进度 dict（见 DownloadProgressTracker）
     error = Signal(str)           # 错误文本
+    warning = Signal(str)         # 警告文本（不弹窗，只写日志）
     level = Signal(float)         # 音量电平 0..1
     started = Signal()
     stopped = Signal()
@@ -56,12 +57,19 @@ class AppController(QObject):
             return
         from .pipeline import Pipeline
 
-        self._pipeline = Pipeline(
-            settings=dict(self.settings),
-            store=store or self.store,
-            callbacks=self,
-        )
-        self._pipeline.start()
+        try:
+            pipe = Pipeline(
+                settings=dict(self.settings),
+                store=store or self.store,
+                callbacks=self,
+            )
+            pipe.start()
+            self._pipeline = pipe
+        except Exception as exc:
+            log.exception("pipeline start failed")
+            self._pipeline = None
+            self.error.emit(f"启动失败：{exc}")
+            self.stopped.emit()
 
     def stop(self) -> None:
         if self._pipeline is not None:
@@ -112,6 +120,9 @@ class AppController(QObject):
 
     def _on_error(self, text: str) -> None:
         self.error.emit(text)
+
+    def _on_warn(self, text: str) -> None:
+        self.warning.emit(text)
 
     def _on_level(self, value: float) -> None:
         self.level.emit(value)

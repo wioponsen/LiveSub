@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="docs/images/icon_256.png" width="112" alt="LiveSub icon">
+  <img src="docs/images/icon_256.png" width="112" alt="LocalLiveSub icon">
 </p>
 
-<h1 align="center">LiveSub</h1>
+<h1 align="center">LocalLiveSub</h1>
 
 <p align="center">
   <b>本地 AI 实时字幕 / 实时翻译</b><br>
@@ -10,6 +10,7 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/wioponsen/LocalLiveSub"><img src="https://img.shields.io/badge/GitHub-wioponsen%2FLocalLiveSub-181717.svg" alt="GitHub"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-3FB6A8.svg" alt="License: MIT"></a>
   <img src="https://img.shields.io/badge/platform-Windows%2010%2F11-1B2E3B.svg" alt="Platform">
   <img src="https://img.shields.io/badge/python-3.10%2B-3776AB.svg" alt="Python">
@@ -18,7 +19,7 @@
 
 ---
 
-LiveSub 是一款 Windows 桌面工具：实时采集**系统声音**（WASAPI loopback）或**麦克风**，用本地模型完成语音识别（faster-whisper）与翻译（NLLB-200），在桌面顶部以歌词式悬浮字幕条显示原文与译文；同时支持字幕记录、SRT/TXT/Markdown/JSON 导出、分段录音与全局快捷键。除首次下载模型外，全程离线运行，不上传任何音频或文本。
+LocalLiveSub 是一款 Windows 桌面工具：实时采集**系统声音**（WASAPI loopback）或**麦克风**，用本地模型完成语音识别（faster-whisper）与翻译（NLLB-200），在桌面顶部以歌词式悬浮字幕条显示原文与译文；同时支持字幕记录、SRT/TXT/Markdown/JSON 导出、分段录音与全局快捷键。除首次下载模型外，全程离线运行，不上传任何音频或文本。
 
 ## 功能特性
 
@@ -26,11 +27,11 @@ LiveSub 是一款 Windows 桌面工具：实时采集**系统声音**（WASAPI l
 - **本地识别与翻译**：faster-whisper（`small` / `medium` / `large-v3-turbo`）+ NLLB-200 600M；NVIDIA 显卡自动加速，失败自动回退 CPU
 - **悬浮字幕条**：无边框、置顶、半透明；默认点击穿透（锁定）；解锁后可拖动并调整字号、原文颜色、译文颜色（各 8 种预设）；位置自动记忆
 - **实时翻译开关**：关闭后仅显示识别原文（不加载翻译模型）；运行中切换立即生效
-- **音频来源与设备**：系统声音 / 麦克风 / 两者同时；运行中可切换
+- **音源开关与设备**：「系统音源」「麦克风音源」各带独立开关（默认开系统音源、关麦克风音源），下拉框实时枚举系统的输出/输入设备；运行中可随时切换
 - **字幕记录与导出**：SQLite 落库；导出 SRT / TXT / Markdown / JSON；双时间戳（系统时间 | 相对开始时间）
 - **分段录音**：手动「开始录音 / 结束录音」，按来源保存 16k WAV 与对应字幕；支持多来源混音
 - **全局快捷键**：开始/停止、开始录音/结束录音、显示字幕条、实时翻译，默认不绑定，可一键填充推荐组合
-- **系统托盘**：最小化到托盘；右键菜单含全部常用操作，并显示已设置的快捷键
+- **系统托盘**：点击最小化按钮缩到托盘继续后台运行；点击窗口关闭按钮（✕）停止引擎并正常退出；右键菜单含全部常用操作，并显示已设置的快捷键
 - **模型下载进度与镜像回退**：日志区显示下载进度条（模型名、网址、大小、百分比），可随时 ✕ 中断；官方站不可达时自动回退 HuggingFace 镜像
 
 ## 界面预览
@@ -74,8 +75,8 @@ LiveSub 是一款 Windows 桌面工具：实时采集**系统声音**（WASAPI l
 
 ### 方式一：下载 Release（推荐）
 
-1. 前往 Releases 页面下载最新的 `LiveSub.zip`，解压到任意目录（例如 `D:\LiveSub\`）。
-2. 双击 `LiveSub.exe` 启动。
+1. 前往 Releases 页面下载最新的 `LocalLiveSub.zip`，解压到任意目录（例如 `D:\LocalLiveSub\`）。
+2. 双击 `LocalLiveSub.exe` 启动。
 3. 首次点击「开始」时会自动下载模型（约 2.2 GB，存放于 exe 同级的 `models\` 目录）。也可以把已下载好的 `models\` 文件夹直接拷到 exe 同级目录离线使用。
 4. 如果官方 HuggingFace 站点无法访问，程序会自动改用镜像 `https://hf-mirror.com`；也可在 `huggingface_mirrors.txt` 中追加镜像地址。
 
@@ -84,7 +85,7 @@ LiveSub 是一款 Windows 桌面工具：实时采集**系统声音**（WASAPI l
 环境要求：Windows 10/11、Python 3.10+（推荐 3.11）。GPU 可选：NVIDIA 显卡（≥ 8GB 显存）可启用 CUDA 加速；没有 GPU 时使用 `small` 模型也能用 CPU 实时运行。
 
 ```powershell
-git clone https://github.com/<your-name>/LiveSub.git
+git clone https://github.com/wioponsen/LocalLiveSub.git
 cd APP
 python -m venv .venv
 .venv\Scripts\activate
@@ -97,7 +98,7 @@ python run.py
 
 ## 使用方法
 
-1. **选择音频来源**：看视频/网课选「系统声音」；面对面/自己说话选「麦克风」；会议双方都说话选「两者」。
+1. **打开音源**：看视频/网课打开「系统音源」；面对面/自己说话打开「麦克风音源」；会议双方都说话则两个都打开。下拉框可选具体设备（「↻」重新枚举设备），默认跟随系统当前输出/输入。
 2. **选择语言**：源语言（默认自动检测）与「翻译为」。
 3. **点击「开始」**：状态变为「正在运行」后开始识别；顶部「实时翻译」可随时开关。
 4. **显示字幕条**：打开「悬浮字幕条」卡片标题右侧的「显示字幕条」开关。
@@ -114,7 +115,8 @@ python run.py
    | 实时翻译 | `Ctrl+Alt+T` |
    | 显示/隐藏字幕条 | `Ctrl+Alt+O` |
 
-8. **托盘**：关闭面板窗口会最小化到托盘；右键托盘图标可显示面板、切换字幕条/翻译、开始/停止、录音、快捷键设置或退出。
+8. **启动等待**：首次使用或模型未下载时，点「开始」后需等待所需模型（语音识别 + 开启翻译时的翻译模型）全部下载并加载完成，状态才会变为「正在运行」；期间可点进度条右侧 ✕ 中断。
+9. **托盘与退出**：点窗口最小化（—）会缩到托盘继续运行（点击托盘图标可重新打开）；点窗口关闭（✕）会停止识别/翻译引擎并正常退出程序。
 
 ## 模型说明
 
@@ -131,7 +133,7 @@ python run.py
 
 | 现象 | 处理 |
 |---|---|
-| 首次下载很慢 / 官网无法访问 | 程序会自动回退镜像 `https://hf-mirror.com`（可在程序目录 `huggingface_mirrors.txt` 追加镜像）；进度条右侧的 ✕ 可立即中断下载并停止本次开始流程 |
+| 首次下载很慢 / 官网无法访问 | 程序会自动回退镜像 `https://hf-mirror.com`（可在程序目录 `huggingface_mirrors.txt` 追加镜像；一旦某镜像成功，后续模型下载会优先使用该镜像，除非它也失效）；进度条右侧的 ✕ 可立即中断下载并停止本次开始流程 |
 | GPU 未启用 / 报 cuDNN 错误 | 安装 `nvidia-cublas-cu12 nvidia-cudnn-cu12`；程序会自动回退 CPU，也可在面板把「运行设备」设为 CPU 并使用 `small` 模型 |
 | 提示找不到 WASAPI loopback 设备 | 确认系统有可用的扬声器/耳机，或改用「麦克风」 |
 | 字幕有延迟 | 使用 GPU + `large-v3-turbo` 通常 1–2 秒；调小「断句静音」可更快出句 |
@@ -145,10 +147,10 @@ python run.py
 
 ```powershell
 pip install pyinstaller
-pyinstaller LiveSub.spec --noconfirm
+pyinstaller LocalLiveSub.spec --noconfirm
 ```
 
-产物为 `dist\LiveSub\LiveSub.exe`（单目录 onedir），已带应用图标、VAD 模型与镜像配置；`livesub.db`、`settings.json`、`models\`、`record\` 均位于 exe 同级目录。详见 [docs/开发文档.md](docs/开发文档.md)。
+产物为 `dist\LocalLiveSub\LocalLiveSub.exe`（单目录 onedir），已带应用图标、VAD 模型与镜像配置；`livesub.db`、`settings.json`、`models\`、`record\` 均位于 exe 同级目录。详见 [docs/开发文档.md](docs/开发文档.md)。
 
 ## 技术栈
 
@@ -160,11 +162,15 @@ pyinstaller LiveSub.spec --noconfirm
 - **模型下载**：Hugging Face Hub
 - **存储**：SQLite
 
+## 项目主页
+
+- GitHub：https://github.com/wioponsen/LocalLiveSub
+
 ## 作者
 
 - **wioponsen**
 - 邮箱：wioponsen@gmail.com
-- 主页：https://wioponsen.github.io/
+- GitHub：https://github.com/wioponsen/LocalLiveSub
 
 ## 致谢
 

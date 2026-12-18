@@ -349,6 +349,7 @@ def test_whisper_load_uses_caller_tracker() -> None:
     from livesub.core.download import DownloadCancelled
 
     cfg = config
+    cfg.reset_preferred_endpoint()
     cfg.mirrors_file().write_text("https://hf-mirror.com\n", encoding="utf-8")
     snap_calls: list = []
 
@@ -416,6 +417,7 @@ def test_pipeline_cancel_stops_start_flow() -> None:
 
     cfg = config
     cfg.ensure_dirs()
+    cfg.reset_preferred_endpoint()
     cfg.mirrors_file().write_text("https://hf-mirror.com\n", encoding="utf-8")
     snap_calls: list = []
 
@@ -491,6 +493,196 @@ def test_pipeline_cancel_stops_start_flow() -> None:
     print("11 pipeline cancel stops start flow: PASS")
 
 
+
+
+def test_start_waits_for_all_models() -> None:
+    """启动：翻译模型未就绪（在下载/加载）时不进入运行态；全部就绪后才回调 _on_started；
+    翻译模型加载失败时启动失败并有明确错误。"""
+    import threading as _th
+    import time as _time
+
+    from livesub.core.pipeline import Pipeline
+    from livesub.storage.store import SubtitleStore
+
+    cfg = config
+    cfg.ensure_dirs()
+    cfg.save_settings(dict(cfg.DEFAULT_SETTINGS))
+
+    class _Col:
+        def __init__(self):
+            self.events = []
+
+        def _on_partial(self, s): pass
+        def _on_asr_final(self, s): pass
+        def _on_final(self, s): pass
+        def _on_status(self, t): self.events.append(("status", t))
+        def _on_progress(self, t): self.events.append(("progress", t))
+        def _on_error(self, t): self.events.append(("error", t))
+        def _on_warn(self, t): self.events.append(("warn", t))
+        def _on_level(self, v): pass
+        def _on_started(self): self.events.append(("started", _time.time()))
+        def _on_stopped(self): self.events.append(("stopped", _time.time()))
+        def _on_session(self, sid): pass
+        def _on_download_progress(self, info): pass
+
+    class _Src:
+        def __init__(self):
+            import threading
+            self.error = None
+            self.last_level = 0.0
+            self.emitted = 0
+            self._thread = threading.Thread(target=lambda: _time.sleep(0.3), daemon=True)
+
+        def start(self):
+            self._thread.start()
+
+        def stop(self):
+            pass
+
+    class _SlowTrans:
+        device = "cpu"
+        loaded = False
+
+        def load(self, *a, **k):
+            _time.sleep(1.2)
+            self.loaded = True
+
+        def release(self):
+            self.loaded = False
+
+    class _BadTrans:
+        device = "cpu"
+        loaded = False
+
+        def load(self, *a, **k):
+            raise RuntimeError("boom in translator")
+
+        def release(self):
+            pass
+
+    def _mk(trans, settings):
+        store = SubtitleStore(os.path.join(_TMP, f"wait_{_time.time_ns()}.db"))
+        col = _Col()
+        p = Pipeline(settings, store, col)
+        p._whisper.load = lambda *a, **k: None
+        p._translator = trans
+        p._sources.start = lambda *a, **k: p._sources.sources.update({"system": _Src()})
+        p._sources.live_sources = lambda: ["system"]
+        p._sources.errors = lambda: []
+        return p, store, col
+
+    base = dict(cfg.DEFAULT_SETTINGS)
+    base.update({"whisper_model": "small", "device": "cpu", "translation_enabled": True,
+                 "audio_system_enabled": True, "audio_mic_enabled": False})
+
+    # 1) 翻译模型加载慢：started 必须等它完成
+    p, st, col = _mk(_SlowTrans(), dict(base))
+    t0 = _time.time()
+    p.start()
+    deadline = t0 + 6
+    while not any(e[0] == "started" for e in col.events) and _time.time() < deadline:
+        _time.sleep(0.05)
+    started_at = next((e[1] for e in col.events if e[0] == "started"), None)
+    assert started_at is not None, col.events
+    assert started_at - t0 >= 1.1, started_at - t0
+    names = [e[0] for e in col.events]
+    i_audio = next((i for i, e in enumerate(col.events) if e[0] == "progress" and "音频采集" in e[1]), None)
+    i_started = names.index("started")
+    assert i_audio is not None and i_audio < i_started, (i_audio, i_started)
+    p.stop()
+    st.close()
+
+    # 2) 翻译模型加载失败：不进入运行态，错误明确，通知 stopped
+    p, st, col = _mk(_BadTrans(), dict(base))
+    p.start()
+    deadline = _time.time() + 5
+    while not any(e[0] == "stopped" for e in col.events) and _time.time() < deadline:
+        _time.sleep(0.05)
+    names = [e[0] for e in col.events]
+    errs = [e[1] for e in col.events if e[0] == "error"]
+    assert "started" not in names and "stopped" in names, col.events
+    assert any("翻译模型加载失败" in e for e in errs), errs
+    assert not p.running
+    st.close()
+
+    # 3) 两个音频开关都关闭：启动失败，提示至少打开一个音频来源
+    p, st, col = _mk(_SlowTrans(), dict(base, audio_system_enabled=False, audio_mic_enabled=False))
+    p.start()
+    deadline = _time.time() + 5
+    while not any(e[0] == "stopped" for e in col.events) and _time.time() < deadline:
+        _time.sleep(0.05)
+    names = [e[0] for e in col.events]
+    errs = [e[1] for e in col.events if e[0] == "error"]
+    assert "started" not in names and "stopped" in names, col.events
+    assert any("至少打开一个音频来源" in e for e in errs), errs
+    st.close()
+    print("12 startup waits all models + clear errors: PASS")
+
+
+def test_preferred_endpoint_after_mirror_success() -> None:
+    """官方站失败、镜像成功后：后续下载把该镜像作为第一候选，不再先卡官方站；
+    若该镜像后来不可用，要回退到官方站/其它镜像。"""
+    from livesub.asr.whisper_engine import _download_snapshot
+    from livesub import config as cfg
+
+    cfg.reset_preferred_endpoint()
+    p = cfg.mirrors_file()
+    p.write_text("https://hf-mirror.com\nhttps://mirror2.example.com\n", encoding="utf-8")
+    # 默认顺序：官方站在第一位
+    assert cfg.download_endpoints()[0] == cfg.HF_DEFAULT_ENDPOINT
+
+    calls: list = []
+    state = {"official_ok": False, "mirror_ok": True, "mirror2_ok": False}
+
+    def snapshot_download(repo, **kwargs):
+        ep = kwargs.get("endpoint") or cfg.HF_DEFAULT_ENDPOINT
+        calls.append(ep)
+        if ep == cfg.HF_DEFAULT_ENDPOINT and not state["official_ok"]:
+            raise OSError("official blocked")
+        if ep == "https://hf-mirror.com" and not state["mirror_ok"]:
+            raise OSError("mirror blocked")
+        if ep == "https://mirror2.example.com" and not state["mirror2_ok"]:
+            raise OSError("mirror2 blocked")
+        return "ok"
+
+    fake_mod = type(sys)("huggingface_hub")
+    fake_mod.snapshot_download = snapshot_download  # type: ignore[attr-defined]
+    real_mod = sys.modules.get("huggingface_hub")
+    sys.modules["huggingface_hub"] = fake_mod  # type: ignore[assignment]
+    try:
+        tr = DownloadProgressTracker("m", "org/repo", lambda i: None, min_interval=0.0,
+                                     endpoint=cfg.download_endpoints()[0])
+        _download_snapshot("org/repo", tempfile.mkdtemp(), tracker=tr)
+        assert calls == [cfg.HF_DEFAULT_ENDPOINT, "https://hf-mirror.com"], calls
+        assert cfg.preferred_endpoint() == "https://hf-mirror.com"
+        # 后续下载（第二个模型）：第一候选就是已成功的镜像
+        eps = cfg.download_endpoints()
+        assert eps[0] == "https://hf-mirror.com", eps
+        assert cfg.HF_DEFAULT_ENDPOINT in eps and "https://mirror2.example.com" in eps
+        calls.clear()
+        tr2 = DownloadProgressTracker("m2", "org/repo", lambda i: None, min_interval=0.0,
+                                      endpoint=eps[0])
+        _download_snapshot("org/repo", tempfile.mkdtemp(), tracker=tr2)
+        assert calls == ["https://hf-mirror.com"], calls   # 不再先打官方站
+
+        # 镜像后来不可用：回退到官方站（官方已恢复）成功，并记住官方站
+        state["mirror_ok"] = False
+        state["official_ok"] = True
+        calls.clear()
+        tr3 = DownloadProgressTracker("m3", "org/repo", lambda i: None, min_interval=0.0,
+                                      endpoint=cfg.download_endpoints()[0])
+        _download_snapshot("org/repo", tempfile.mkdtemp(), tracker=tr3)
+        assert calls == ["https://hf-mirror.com", cfg.HF_DEFAULT_ENDPOINT], calls
+        assert cfg.preferred_endpoint() == cfg.HF_DEFAULT_ENDPOINT
+    finally:
+        cfg.reset_preferred_endpoint()
+        if real_mod is not None:
+            sys.modules["huggingface_hub"] = real_mod
+        else:
+            sys.modules.pop("huggingface_hub", None)
+    print("13 preferred endpoint remembered + fallback: PASS")
+
+
 def main() -> int:
     test_tracker()
     test_none_stdio_tqdm()
@@ -503,6 +695,8 @@ def main() -> int:
     test_run_abortable_immediate()
     test_whisper_load_uses_caller_tracker()
     test_pipeline_cancel_stops_start_flow()
+    test_start_waits_for_all_models()
+    test_preferred_endpoint_after_mirror_success()
     print("test_download_progress: PASS")
     return 0
 

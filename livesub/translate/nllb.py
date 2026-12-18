@@ -50,7 +50,7 @@ def ensure_nllb_model(progress_cb=None, download_cb=None, tracker=None) -> str:
     model_name = "nllb-200-distilled-600M-ct2-int8"
     if tracker is None and download_cb is not None:
         tracker = DownloadProgressTracker(model_name, config.NLLB_REPO, download_cb,
-                                          endpoint=config.HF_DEFAULT_ENDPOINT)
+                                          endpoint=config.download_endpoints()[0])
     if tracker is None:
         try:
             from huggingface_hub.utils import disable_progress_bars
@@ -86,8 +86,9 @@ def ensure_nllb_model(progress_cb=None, download_cb=None, tracker=None) -> str:
                 if not pending:
                     done = True
                     break
-                if tracker is not None:
-                    tracker.reset_for_endpoint(endpoint)  # 切换站点：进度归零，UI 显示镜像地址
+            if tracker is not None and (idx > 0 or tracker.endpoint != endpoint.rstrip("/")):
+                tracker.reset_for_endpoint(endpoint)  # 切换站点：进度归零，UI 显示镜像地址
+                if idx > 0:
                     tracker.set_file_total(len(pending))
             ok = True
             for fname in pending:
@@ -128,6 +129,7 @@ def ensure_nllb_model(progress_cb=None, download_cb=None, tracker=None) -> str:
                     tracker.note_file_done()
             if ok and not _pending_files():
                 done = True
+                config.remember_working_endpoint(endpoint)   # 后续下载优先用这个可用站点
                 break
             if not ok and idx + 1 < len(endpoints):
                 continue

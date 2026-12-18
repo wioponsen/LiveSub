@@ -63,13 +63,13 @@ def main() -> int:
         try:
             import ctypes
 
-            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("LiveSub.Desktop.0.1")
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("LocalLiveSub.Desktop.0.3")
         except Exception:
             pass
 
     app = QApplication(sys.argv)
-    app.setApplicationName("LiveSub")
-    app.setApplicationDisplayName("LiveSub")
+    app.setApplicationName("LocalLiveSub")
+    app.setApplicationDisplayName("LocalLiveSub")
     app.setWindowIcon(_app_icon())
     app.setQuitOnLastWindowClosed(False)
 

@@ -1,10 +1,10 @@
 """全局快捷键管理。
 
 Windows 上使用 Win32 ``RegisterHotKey`` / ``UnregisterHotKey``，并安装 Qt
-原生事件过滤器接收 ``WM_HOTKEY``，因此即使 LiveSub 窗口在后台、失焦或最小化到
+原生事件过滤器接收 ``WM_HOTKEY``，因此即使 LocalLiveSub 窗口在后台、失焦或最小化到
 托盘，快捷键也能触发（真正的系统级全局热键）。
 
-非 Windows 平台（开发/测试环境）退化为 Qt 应用级 ``QShortcut``（仅当 LiveSub
+非 Windows 平台（开发/测试环境）退化为 Qt 应用级 ``QShortcut``（仅当 LocalLiveSub
 窗口或其后代有焦点时生效），保证接口与行为一致、单元测试可运行。
 
 动作标识（action）与设置键（``config.DEFAULT_SETTINGS``）的对应关系：

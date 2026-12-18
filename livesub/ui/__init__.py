@@ -1,1 +1,1 @@
-"""LiveSub 界面包。"""
+"""LocalLiveSub 界面包。"""

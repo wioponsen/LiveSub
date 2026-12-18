@@ -5,7 +5,7 @@ import logging
 import time
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer, QSize, Signal, QUrl
+from PySide6.QtCore import Qt, QTimer, QSize, Signal, QUrl, QEvent
 from PySide6.QtGui import (
     QAction, QIcon, QPainter, QColor, QFont, QPixmap, QDesktopServices, QKeySequence,
 )
@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (
 )
 
 from .. import config
-from ..audio.capture import list_microphones
+from ..audio.capture import list_microphone_devices, list_output_devices
 from ..core.bus import AppController
 from ..core.hotkeys import ACTION_IDS, ACTIONS, RECOMMENDED_HOTKEYS, HotkeyManager, normalize_hotkey
 from ..core.models import SubtitleSegment
@@ -132,11 +132,11 @@ class ToggleSwitch(QWidget):
 
 
 class AboutDialog(QDialog):
-    """关于 LiveSub：软件名称/版本、致谢（开源库）、作者信息（均可点击链接）。"""
+    """关于 LocalLiveSub：软件名称/版本、致谢（开源库）、作者信息（均可点击链接）。"""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setWindowTitle("关于 LiveSub")
+        self.setWindowTitle("关于 LocalLiveSub")
         self.setModal(True)
         self.setMinimumWidth(520)
         self.setStyleSheet(PANEL_QSS + """
@@ -159,7 +159,7 @@ class AboutDialog(QDialog):
         icon_lbl.setPixmap(_app_icon().pixmap(40, 40))
         icon_lbl.setFixedSize(40, 40)
         head.addWidget(icon_lbl)
-        name = QLabel("LiveSub"); name.setObjectName("aboutTitle")
+        name = QLabel("LocalLiveSub"); name.setObjectName("aboutTitle")
         ver = QLabel(f"v{config.APP_VERSION}"); ver.setObjectName("aboutVersion")
         head.addWidget(name)
         head.addWidget(ver, 0, Qt.AlignBottom)
@@ -244,7 +244,7 @@ class HotkeyDialog(QDialog):
         lay.addWidget(title)
         hint = QLabel(
             "点击输入框后按下想要的组合键（如 Ctrl+Alt+S、F9），需包含修饰键或功能键。\n"
-            "留空表示不设置；快捷键在 LiveSub 位于后台时同样生效。"
+            "留空表示不设置；快捷键在 LocalLiveSub 位于后台时同样生效。"
         )
         hint.setObjectName("hkHint")
         hint.setWordWrap(True)
@@ -374,7 +374,7 @@ class MainWindow(QMainWindow):
         self._final_count = 0
         self._closing = False
 
-        self.setWindowTitle("LiveSub · 本地 AI 实时字幕")
+        self.setWindowTitle("LocalLiveSub · 本地 AI 实时字幕")
         self.setWindowIcon(_app_icon())
 
         self._build_ui()
@@ -391,7 +391,7 @@ class MainWindow(QMainWindow):
         self._apply_run_lock(False)
         self._refresh_overlay()
         self._set_status("就绪", "idle")
-        self._log("LiveSub 已就绪", "info")
+        self._log("LocalLiveSub 已就绪", "info")
         self._init_hotkeys()
 
         # 电平表刷新定时器
@@ -417,15 +417,15 @@ class MainWindow(QMainWindow):
         title_col.setSpacing(2)
         title_row = QHBoxLayout()
         title_row.setSpacing(6)
-        title = QLabel("LiveSub")
+        title = QLabel("LocalLiveSub")
         title.setObjectName("title")
         title.setCursor(Qt.PointingHandCursor)
-        title.setToolTip("点击查看关于 LiveSub")
+        title.setToolTip("点击查看关于 LocalLiveSub")
         title.mouseReleaseEvent = self._on_version_clicked  # type: ignore[method-assign]
         self.title_label = title
         self.version_label = QLabel(f"v{config.APP_VERSION}")
         self.version_label.setObjectName("versionLabel")
-        self.version_label.setToolTip(f"LiveSub v{config.APP_VERSION}")
+        self.version_label.setToolTip(f"LocalLiveSub v{config.APP_VERSION}")
         title_row.addWidget(title)
         title_row.addWidget(self.version_label, 0, Qt.AlignBottom)
         title_row.addStretch(1)
@@ -545,7 +545,20 @@ class MainWindow(QMainWindow):
         return frame, lay
 
     def _build_source_card(self) -> QFrame:
-        card, lay = self._card("音频与模型")
+        title_extra = QWidget()
+        trow = QHBoxLayout(title_extra)
+        trow.setContentsMargins(0, 0, 0, 0)
+        trow.setSpacing(6)
+        refresh_lbl = QLabel("刷新设备")
+        refresh_lbl.setStyleSheet("color: #7F94A0; font-size: 11px;")
+        self.refresh_devices_btn = QPushButton("↻")
+        self.refresh_devices_btn.setObjectName("ghost")
+        self.refresh_devices_btn.setToolTip("重新枚举系统的音频输入/输出设备")
+        self.refresh_devices_btn.setFixedSize(24, 22)
+        self.refresh_devices_btn.clicked.connect(self._on_refresh_devices)
+        trow.addWidget(refresh_lbl)
+        trow.addWidget(self.refresh_devices_btn)
+        card, lay = self._card("音频与模型", title_extra=title_extra)
         grid = QGridLayout()
         grid.setHorizontalSpacing(10)
         grid.setVerticalSpacing(8)
@@ -553,17 +566,31 @@ class MainWindow(QMainWindow):
         grid.setColumnStretch(1, 1)
 
         row = 0
-        grid.addWidget(QLabel("音频来源"), row, 0)
-        self.source_combo = QComboBox()
-        self.source_combo.addItem("系统声音（扬声器）", "system")
-        self.source_combo.addItem("麦克风", "mic")
-        self.source_combo.addItem("系统声音 + 麦克风", "both")
-        grid.addWidget(self.source_combo, row, 1)
+        # 系统音源：标签 + 开关 + 输出设备下拉（只列系统声音输出设备）
+        sys_row = QHBoxLayout()
+        sys_row.setSpacing(6)
+        self.system_switch = ToggleSwitch(True)
+        self.system_switch.setToolTip("系统音源开关：采集电脑正在播放的声音（如视频/会议/网课）。运行中切换立即生效。")
+        sys_row.addWidget(self.system_switch)
+        self.system_combo = QComboBox()
+        self.system_combo.setToolTip("选择要采集的系统声音输出设备（默认跟随系统当前输出）")
+        self.system_combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        sys_row.addWidget(self.system_combo, 1)
+        grid.addWidget(QLabel("系统音源"), row, 0)
+        grid.addLayout(sys_row, row, 1)
         row += 1
 
-        grid.addWidget(QLabel("麦克风设备"), row, 0)
+        mic_row = QHBoxLayout()
+        mic_row.setSpacing(6)
+        self.mic_switch = ToggleSwitch(False)
+        self.mic_switch.setToolTip("麦克风音源开关：采集麦克风输入（自己/现场说话）。运行中切换立即生效。")
+        mic_row.addWidget(self.mic_switch)
         self.mic_combo = QComboBox()
-        grid.addWidget(self.mic_combo, row, 1)
+        self.mic_combo.setToolTip("选择麦克风输入设备（默认跟随系统当前输入）")
+        self.mic_combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        mic_row.addWidget(self.mic_combo, 1)
+        grid.addWidget(QLabel("麦克风音源"), row, 0)
+        grid.addLayout(mic_row, row, 1)
         row += 1
 
         grid.addWidget(QLabel("语音识别模型"), row, 0)
@@ -600,9 +627,8 @@ class MainWindow(QMainWindow):
         row += 1
 
         lay.addLayout(grid)
-        self.mic_combo.setEnabled(False)
-        self.source_combo.currentIndexChanged.connect(self._on_source_changed)
-        self._reload_mics()
+        self._reload_devices()
+        self._on_source_changed()
         return card
 
     def _build_lang_card(self) -> QFrame:
@@ -953,7 +979,7 @@ class MainWindow(QMainWindow):
 
     def _build_tray(self) -> None:
         self.tray = QSystemTrayIcon(_app_icon(), self)
-        self.tray.setToolTip("LiveSub · 本地 AI 实时字幕")
+        self.tray.setToolTip("LocalLiveSub · 本地 AI 实时字幕")
         menu = QMenu()
         act_show = menu.addAction("显示控制面板")
         act_show.triggered.connect(self._show_window)
@@ -1024,7 +1050,10 @@ class MainWindow(QMainWindow):
         self.ctl.session_changed.connect(self._on_session)
 
         self.start_btn.clicked.connect(self._on_start_stop)
-        self.source_combo.currentIndexChanged.connect(self._save_ui_settings)
+        self.ctl.warning.connect(self._on_warning)
+        self.system_switch.toggled.connect(self._on_audio_switch_toggled)
+        self.mic_switch.toggled.connect(self._on_audio_switch_toggled)
+        self.system_combo.currentIndexChanged.connect(self._save_ui_settings)
         self.mic_combo.currentIndexChanged.connect(self._save_ui_settings)
         self.model_combo.currentIndexChanged.connect(self._save_ui_settings)
         self.device_combo.currentIndexChanged.connect(self._save_ui_settings)
@@ -1041,14 +1070,20 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------ settings
     def _apply_settings_to_ui(self) -> None:
         s = self.ctl.settings
-        widgets = [self.source_combo, self.mic_combo, self.model_combo, self.device_combo,
+        widgets = [self.system_switch, self.mic_switch, self.system_combo, self.mic_combo, self.model_combo, self.device_combo,
                    self.src_combo, self.tgt_combo, self.silence_slider, self.merge_slider, self.font_slider,
                    self.opacity_slider, self.lock_overlay_cb, self.show_source_cb,
                    self.asr_cb, self.translate_cb]
         for w in widgets:
             w.blockSignals(True)
         try:
-            self.source_combo.setCurrentIndex(max(0, self.source_combo.findData(s.get("audio_source", "system"))))
+            kind = str(s.get("audio_source", "system"))
+            sys_on = bool(s.get("audio_system_enabled", kind in ("system", "both")))
+            mic_on = bool(s.get("audio_mic_enabled", kind in ("mic", "both")))
+            self.system_switch.setChecked(sys_on)
+            self.mic_switch.setChecked(mic_on)
+            self._select_combo_data(self.system_combo, s.get("system_device"))
+            self._select_combo_data(self.mic_combo, s.get("mic_device"))
             idx = self.model_combo.findData(s.get("whisper_model"))
             self.model_combo.setCurrentIndex(max(0, idx))
             idx = self.device_combo.findData(s.get("device", "auto"))
@@ -1076,7 +1111,10 @@ class MainWindow(QMainWindow):
 
     def _collect_ui_settings(self) -> dict:
         return {
-            "audio_source": self.source_combo.currentData(),
+            "audio_system_enabled": self.system_switch.isChecked(),
+            "audio_mic_enabled": self.mic_switch.isChecked(),
+            "audio_source": self._audio_kind_from_ui(),
+            "system_device": self.system_combo.currentData(),
             "mic_device": self.mic_combo.currentData(),
             "whisper_model": self.model_combo.currentData(),
             "device": self.device_combo.currentData(),
@@ -1139,28 +1177,78 @@ class MainWindow(QMainWindow):
         self._apply_settings_to_ui()
         self._save_ui_settings()
 
-    def _reload_mics(self) -> None:
+    def _select_combo_data(self, combo: QComboBox, value) -> None:
+        """按设备 key 选中下拉项；保存的设备当前不可用（不在列表里）时回到第 0 项（系统默认设备），
+        不把不可用设备列出来。"""
+        idx = combo.findData(value)
+        if idx < 0:
+            idx = 0
+        combo.setCurrentIndex(idx)
+
+    def _audio_kind_from_ui(self) -> str:
+        s = self.system_switch.isChecked()
+        m = self.mic_switch.isChecked()
+        if s and m:
+            return "both"
+        if s:
+            return "system"
+        if m:
+            return "mic"
+        return "none"
+
+    def _reload_devices(self) -> None:
+        """实时枚举系统音频设备：系统音源只列输出（loopback）设备，麦克风音源只列输入设备。"""
+        cur_sys = self.system_combo.currentData()
+        cur_mic = self.mic_combo.currentData()
+        self.system_combo.blockSignals(True)
+        self.system_combo.clear()
+        self.system_combo.addItem("系统默认输出（跟随系统）", None)
+        for name in list_output_devices():
+            self.system_combo.addItem(name, name)
+        self.system_combo.blockSignals(False)
         self.mic_combo.blockSignals(True)
         self.mic_combo.clear()
-        self.mic_combo.addItem("系统默认麦克风", None)
-        for name in list_microphones():
-            self.mic_combo.addItem(name, name)
+        self.mic_combo.addItem("系统默认输入（跟随系统）", None)
+        for dev in list_microphone_devices():
+            label = dev["name"]
+            if dev.get("hostapi") and "WASAPI" not in str(dev.get("hostapi")).upper():
+                label = f"{label}（{dev['hostapi']}）"
+            self.mic_combo.addItem(label, dev["key"])
         self.mic_combo.blockSignals(False)
+        self._select_combo_data(self.system_combo, cur_sys)
+        self._select_combo_data(self.mic_combo, cur_mic)
+
+    def _on_refresh_devices(self) -> None:
+        self._reload_devices()
+        self._log("已重新枚举音频设备", "info")
+
+    def _on_audio_switch_toggled(self, _checked: bool) -> None:
+        self._on_source_changed()
+        self._save_ui_settings()
 
     def _on_source_changed(self) -> None:
-        src = self.source_combo.currentData()
-        self.mic_combo.setEnabled(src in ("mic", "both"))
+        sys_on = self.system_switch.isChecked()
+        mic_on = self.mic_switch.isChecked()
+        self.system_combo.setEnabled(sys_on)
+        self.mic_combo.setEnabled(mic_on)
+        self.system_switch.setToolTip(
+            "系统音源开关：采集电脑正在播放的声音（如视频/会议/网课）。运行中切换立即生效。"
+        )
+        self.mic_switch.setToolTip(
+            "麦克风音源开关：采集麦克风输入（自己/现场说话）。运行中切换立即生效。"
+        )
 
     def _apply_run_lock(self, running: bool) -> None:
-        """运行中锁定「下次启动才生效」的设置项（识别模型/运行设备）；音频来源/麦克风可热切换。"""
+        """运行中锁定「下次启动才生效」的设置项（识别模型/运行设备）；音频开关/设备可热切换。"""
         for w in (self.model_combo, self.device_combo):
             w.setEnabled(not running)
             w.setToolTip(
                 "运行中无法修改，停止后可调整（重启后生效）" if running else ""
             )
-        self.source_combo.setEnabled(True)
-        self.source_combo.setToolTip("运行中切换立即生效（只替换采集源，不重启识别）")
-        self.mic_combo.setToolTip("运行中切换立即生效")
+        self.system_switch.setEnabled(True)
+        self.mic_switch.setEnabled(True)
+        self.system_combo.setToolTip("运行中切换立即生效（只替换采集源，不重启识别）")
+        self.mic_combo.setToolTip("运行中切换立即生效（只替换采集源，不重启识别）")
         self._on_source_changed()
 
     def _on_translate_cb_toggled(self, checked: bool) -> None:
@@ -1272,6 +1360,13 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(0, self._do_start)
 
     def _do_start(self) -> None:
+        if not (self.system_switch.isChecked() or self.mic_switch.isChecked()):
+            self._log("请至少打开一个音频来源（系统音源 / 麦克风音源）后再开始", "warn")
+            self._set_status("就绪", "idle")
+            self.start_btn.setEnabled(True)
+            self._apply_run_lock(False)
+            QMessageBox.warning(self, "LocalLiveSub", "请至少打开一个音频来源（系统音源 / 麦克风音源）后再点击「开始」。")
+            return
         self._apply_run_lock(True)
         self.history_list.clear()
         self._final_count = 0
@@ -1288,6 +1383,7 @@ class MainWindow(QMainWindow):
         self.ctl.stop()
 
     def _on_started(self) -> None:
+        self._pending_error_status = False
         self._log("已开始", "ok")
         self._apply_run_lock(True)
         self.start_btn.setEnabled(True)
@@ -1308,7 +1404,11 @@ class MainWindow(QMainWindow):
         self.start_btn.setProperty("running", False)
         self.start_btn.style().unpolish(self.start_btn)
         self.start_btn.style().polish(self.start_btn)
-        self._set_status("已停止", "idle")
+        if getattr(self, "_pending_error_status", False):
+            self._pending_error_status = False
+            self._set_status("启动失败（见日志）", "error")
+        else:
+            self._set_status("已停止", "idle")
 
     def _on_session(self, sid: int) -> None:
         self._session_id = sid
@@ -1320,10 +1420,25 @@ class MainWindow(QMainWindow):
     def _on_progress(self, text: str) -> None:
         self._log(text, "info")
 
+    def _on_warning(self, text: str) -> None:
+        """警告只写日志（不弹窗打断）。"""
+        self._log(text, "warn")
+
     def _on_error(self, text: str) -> None:
+        """错误：写日志 + 顶部状态标红 + 弹窗提示（窗口不可见时用托盘气泡，避免弹窗跑到后台）。"""
         self._log(text, "error")
+        if not self.ctl.running:
+            self._pending_error_status = True
+            self._set_status("启动失败（见日志）", "error")
+        else:
+            self._set_status("出错（见日志）", "error")
         if self.isVisible():
-            QMessageBox.warning(self, "LiveSub", text)
+            QMessageBox.warning(self, "LocalLiveSub", text)
+        else:
+            try:
+                self.tray.showMessage("LocalLiveSub 出错", text, QSystemTrayIcon.Warning, 6000)
+            except Exception:
+                pass
 
     def _set_status(self, text: str, state: str) -> None:
         self.status_label.setText(text)
@@ -1559,7 +1674,7 @@ class MainWindow(QMainWindow):
         self._run_models_migration(src, dst, switch_to=dst)
 
     def _on_migrate_legacy(self) -> None:
-        """把旧版本的模型目录（%LOCALAPPDATA%\\LiveSub\\models）合并迁移到当前模型目录。"""
+        """把旧版本的模型目录（%LOCALAPPDATA%\\LocalLiveSub\\models）合并迁移到当前模型目录。"""
         legacy = config.legacy_models_dir()
         if legacy is None:
             QMessageBox.information(self, "迁移旧版模型", "没有发现旧版本的模型目录。")
@@ -1575,6 +1690,35 @@ class MainWindow(QMainWindow):
         entries = config.describe_models_migration(src, dst)
         total = sum(sz for _, sz in entries)
         if not entries or total <= 0:
+            # 当前模型目录没有可迁移的模型文件（空/不存在/目标已有）：仍允许把模型目录切换到新位置
+            if switch_to is not None and switch_to.resolve() != config.MODELS_DIR.resolve():
+                msg = QMessageBox(self)
+                msg.setWindowTitle("迁移模型")
+                msg.setIcon(QMessageBox.Question)
+                msg.setText("当前模型目录没有可迁移的模型文件。")
+                msg.setInformativeText(
+                    f"当前模型目录：{src}\n新模型目录：{dst}\n\n"
+                    "是否把模型目录设置为新的位置？（不会迁移任何文件）"
+                )
+                msg.setStandardButtons(QMessageBox.Yes | QMessageBox.Cancel)
+                msg.button(QMessageBox.Yes).setText("设为新模型目录")
+                msg.button(QMessageBox.Cancel).setText("取消")
+                if msg.exec() != QMessageBox.Yes:
+                    return
+                try:
+                    dst.mkdir(parents=True, exist_ok=True)
+                except Exception:
+                    pass
+                config.set_models_dir(switch_to)
+                self._refresh_data_dir_label()
+                self._update_legacy_button()
+                self._log(f"模型目录已设置为：{config.MODELS_DIR}", "ok")
+                QMessageBox.information(
+                    self, "迁移模型",
+                    f"模型目录已设置为新位置：\n{config.MODELS_DIR}\n\n"
+                    "（当前目录没有模型文件，未迁移任何文件；下次启动仍会使用这个位置。）",
+                )
+                return
             QMessageBox.information(
                 self, "迁移模型",
                 f"没有可迁移的模型。\n源模型目录：{src}\n目标模型目录：{dst}"
@@ -1727,7 +1871,14 @@ class MainWindow(QMainWindow):
             self._show_window()
 
     def _quit(self) -> None:
+        if getattr(self, "_quit_done", False):
+            return
+        self._quit_done = True
         self._closing = True
+        try:
+            self._level_timer.stop()
+        except Exception:
+            pass
         try:
             if hasattr(self, "hotkeys"):
                 self.hotkeys.shutdown()
@@ -1737,9 +1888,15 @@ class MainWindow(QMainWindow):
             self.ctl.stop()
         except Exception:
             pass
-        self.overlay.hide()
-        self.tray.hide()
-        self.store.close()
+        try:
+            self.overlay.hide()
+            self.tray.hide()
+        except Exception:
+            pass
+        try:
+            self.store.close()
+        except Exception:
+            pass
         QApplication.quit()
 
     def shutdown_hotkeys(self) -> None:
@@ -1747,14 +1904,33 @@ class MainWindow(QMainWindow):
         if hasattr(self, "hotkeys"):
             self.hotkeys.shutdown()
 
+    def changeEvent(self, event) -> None:  # noqa: N802
+        """最小化（标题栏最小化按钮/任务栏）→ 隐藏窗口到系统托盘。"""
+        if (event.type() == QEvent.Type.WindowStateChange and not self._closing
+                and self.isMinimized()):
+            QTimer.singleShot(0, self._minimize_to_tray)
+        super().changeEvent(event)
+
+    def _minimize_to_tray(self) -> None:
+        if self._closing:
+            return
+        try:
+            self.setWindowState(self.windowState() & ~Qt.WindowMinimized)
+        except Exception:
+            pass
+        self.hide()
+        try:
+            self.tray.showMessage(
+                "LocalLiveSub", "已最小化到系统托盘，点击图标可重新打开。",
+                QSystemTrayIcon.Information, 2000,
+            )
+        except Exception:
+            pass
+
     def closeEvent(self, event) -> None:  # noqa: N802
+        """点击窗口关闭按钮（✕）→ 停止引擎并正常退出程序。"""
         if self._closing:
             event.accept()
             return
-        # 关闭窗口 -> 最小化到托盘
-        event.ignore()
-        self.hide()
-        self.tray.showMessage(
-            "LiveSub", "已最小化到系统托盘，点击图标可重新打开。",
-            QSystemTrayIcon.Information, 2000,
-        )
+        event.accept()
+        self._quit()

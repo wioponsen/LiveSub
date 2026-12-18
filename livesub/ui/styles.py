@@ -1,4 +1,4 @@
-"""LiveSub 界面样式（Qt 样式表）。"""
+"""LocalLiveSub 界面样式（Qt 样式表）。"""
 from __future__ import annotations
 
 # 墨蓝墨水深色主题：面板色 #14212B，纸面文字 #E8E4D9，青色信号色 #3FB6A8

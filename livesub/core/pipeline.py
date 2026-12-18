@@ -299,6 +299,12 @@ class Pipeline:
         self._download_cancelled = False         # 用户取消了下载（启动失败信息不要当成错误弹窗）
         self._download_stop_evt = threading.Event()  # 取消下载后发出的「同时停止本次开始流程」信号
         self._download_stop_active = False       # 本次下载取消是否还要顺带停止管线
+        # ---- 启动阶段性约束 ----
+        self._ready_evt = threading.Event()       # 启动完成（模型就绪 + 采集启动）才 set
+        self._translator_ready_evt = threading.Event()
+        self._need_translator = False            # 本次启动是否需要翻译模型（启动时 translation_enabled=True）
+        self._translator_ready = False
+        self._translator_load_error = ""
 
     @property
     def running(self) -> bool:
@@ -347,6 +353,11 @@ class Pipeline:
         self._download_cancelled = False
         self._download_stop_evt.clear()
         self._download_stop_active = False
+        self._ready_evt.clear()
+        self._translator_ready_evt.clear()
+        self._translator_ready = False
+        self._translator_load_error = ""
+        self._need_translator = bool(self._translation_enabled)
         with self._download_lock:
             self._download_trackers = []
         if self.store is not None:
@@ -367,6 +378,13 @@ class Pipeline:
     def _init_and_run(self) -> None:
         try:
             self._progress("正在加载 VAD…")
+            try:
+                v = SileroVad()
+                if v.mode != "onnx":
+                    reason = getattr(v, "init_error", None) or "未知原因"
+                    self._warn(f"VAD 模型未启用，已降级为能量阈值检测（断句精度会下降）：{reason}")
+            except Exception as exc:
+                self._warn(f"VAD 初始化异常，已降级为能量阈值检测：{exc}")
             model_name = self.settings.get("whisper_model", "large-v3-turbo")
             device = self.settings.get("device", "auto")
             self._progress(f"正在加载语音识别模型 {model_name}…")
@@ -376,47 +394,70 @@ class Pipeline:
                                    download_cb=self._download_progress, tracker=tracker)
             finally:
                 self._drop_tracker(tracker)
+            if self._stop_evt.is_set():
+                return
             self._progress(f"语音识别就绪（{self._whisper.device}）")
 
-            # 翻译模型：仅当开启翻译时后台加载（不阻塞 ASR 启动）；
-            # 运行中再打开翻译开关时由 apply_settings 按需加载
-            if self._translation_enabled:
+            # 翻译模型：开启翻译时也需要在「开始」完成前就绪（不能先进入运行态再下载第二个模型）
+            if self._need_translator and self._translation_enabled:
                 self._ensure_translator_started()
+                self._progress("正在等待翻译模型就绪…")
+                while not self._translator_ready_evt.wait(0.1):
+                    if self._stop_evt.is_set():
+                        return
+                    if not self._translation_enabled:
+                        break        # 等待期间用户关闭了实时翻译：不再等翻译模型
+                    if self._download_stop_evt.is_set() and self._download_cancelled:
+                        raise DownloadCancelled("下载已中断")
+                if self._stop_evt.is_set():
+                    return
+                if self._download_stop_evt.is_set() and self._download_cancelled:
+                    raise DownloadCancelled("下载已中断")
+                # 等待结束（就绪事件已置位）：若模型加载失败且翻译仍开启 → 启动失败
+                if self._translator_failed and not self._translator_ready and self._translation_enabled:
+                    detail = f"：{self._translator_load_error}" if self._translator_load_error else ""
+                    raise RuntimeError(
+                        f"翻译模型加载失败{detail}（可在顶部关闭「实时翻译」后仅使用语音识别，或检查网络/磁盘后重试）"
+                    )
+            if self._stop_evt.is_set():
+                return
 
-            # 若在此节点下载已被用户取消（并触发了「停止开始流程」），别再继续启动采集
-            if self._download_stop_evt.is_set() and self._download_cancelled:
-                self._running = False
-                raise DownloadCancelled("下载已中断")
+            # 至少需要一路音频来源
+            if not self._any_audio_enabled():
+                raise RuntimeError("请至少打开一个音频来源（系统音源 / 麦克风音源）")
 
             self._progress("正在准备音频采集…")
             # 时间基准：从采集启动这一刻起算（字幕 t_start 与录音时间轴对齐）
             self._t0 = time.monotonic()
-            self._sources.start(
-                self.settings.get("audio_source", "system"),
-                mic_device=self.settings.get("mic_device"),
-            )
+            self._start_sources()
             # 检查采集源是否报错（稍等片刻让采集线程启动）
             time.sleep(0.4)
+            if self._stop_evt.is_set():
+                return
             errs = self._sources.errors()
+            live = self._sources.live_sources()
             if errs:
+                # 采集失败不能静默进入“运行中”：无任何可用来源则直接失败
+                if not live:
+                    raise RuntimeError("音频采集启动失败：" + "；".join(errs))
                 for e in errs:
-                    self._error(e)
-            if not self._sources.sources:
+                    self._error(f"部分音频来源不可用：{e}")
+            if not live:
                 raise RuntimeError("没有可用的音频采集源")
 
             self._segmenter = _Segmenter(self, self._sources.frame_q)
             self._segmenter.start()
             self._workers.append(self._segmenter)
 
-            asr_t = threading.Thread(target=self._asr_worker, daemon=True, name="asr-worker")
-            asr_t.start()
-            self._workers.append(asr_t)
+            self._spawn_guarded(self._asr_worker, "asr-worker", "语音识别")
             # 翻译线程常驻（没有任务时空转）——运行中若打开翻译开关也能工作
-            tr_t = threading.Thread(target=self._translate_worker, daemon=True, name="translate-worker")
-            tr_t.start()
-            self._workers.append(tr_t)
+            self._spawn_guarded(self._translate_worker, "translate-worker", "翻译")
+            self._spawn_guarded(self._silence_monitor, "audio-monitor", "音频监测")
 
+            if self._stop_evt.is_set():
+                return
             self._running = True
+            self._ready_evt.set()
             self._status("正在运行")
             self._notify(self.cb._on_started)
             self._notify(self.cb._on_session, self._session_id)
@@ -432,11 +473,16 @@ class Pipeline:
             # 当前线程是 init worker，stop() 内部已跳过 join 自己
             self.stop()
         except Exception as exc:
-            self._running = False
+            if self._stop_evt.is_set():
+                return
             if self._download_cancelled:
                 self._progress("已中断模型下载")
-            else:
-                self._error(f"启动失败：{exc}")
+                self._notify(self.cb._on_stopped)
+                return
+            # 启动失败：清理已启动的东西（模型/采集/翻译线程），把错误说清楚，然后通知停止
+            log.exception("启动失败")
+            self._error(f"启动失败：{exc}")
+            self._cleanup_failed_start()
             self._notify(self.cb._on_stopped)
 
     def _init_translator(self) -> None:
@@ -450,24 +496,113 @@ class Pipeline:
                                       download_cb=self._download_progress, tracker=tracker)
             finally:
                 self._drop_tracker(tracker)
+            self._translator_ready = True
+            self._translator_ready_evt.set()
             self._progress(f"翻译模型就绪（{self._translator.device}）")
         except DownloadCancelled:
             self._translator_failed = True   # 让翻译线程别再空等模型加载
+            self._translator_ready_evt.set()
             self._progress("已中断翻译模型下载")
             # 用户点 ✕ 中断下载：不只停下载，也停止本次「开始」流程
             self._stop_after_cancel()
         except Exception as exc:
             self._translator_failed = True
+            self._translator_load_error = str(exc)
+            self._translator_ready_evt.set()
             if self._download_cancelled:
                 self._progress("已中断翻译模型下载")
                 self._stop_after_cancel()
             else:
-                self._error(f"翻译模型加载失败：{exc}")
+                log.exception("翻译模型加载失败")
+                # 启动阶段：_init_and_run 正在等待翻译模型就绪，由它统一报「启动失败：翻译模型加载失败…」
+                # 并完整清理/通知停止（避免重复弹两次错误框）；
+                # 运行中手动打开翻译时加载失败：报错但继续用语音识别（不停止管线）
+                if self._ready_evt.is_set():
+                    self._error(f"翻译模型加载失败：{exc}")
+
+    def _spawn_guarded(self, fn, name: str, label: str) -> None:
+        """启动工作线程并兜底捕获异常，避免线程静默死掉后程序看似运行实则无字幕。"""
+        def _target():
+            try:
+                fn()
+            except Exception as exc:
+                log.exception("%s线程异常退出", label)
+                self._error(f"{label}线程异常退出：{exc}")
+        t = threading.Thread(target=_target, daemon=True, name=name)
+        t.start()
+        self._workers.append(t)
+
+    def _silence_monitor(self) -> None:
+        """监测采集源是否长时间没有音频信号（例如选错输出设备/设备无声音），给出提示。"""
+        silent_since: dict[str, float] = {}
+        warned: set[str] = set()
+        while not self._stop_evt.is_set():
+            time.sleep(1.0)
+            try:
+                for k, src in list(self._sources.sources.items()):
+                    if src.error:
+                        continue
+                    if getattr(src, "_thread", None) is not None and not src._thread.is_alive():
+                        continue
+                    lvl = float(getattr(src, "last_level", 0.0) or 0.0)
+                    if lvl < 1e-4:
+                        silent_since.setdefault(k, time.monotonic())
+                        if k not in warned and time.monotonic() - silent_since[k] > 12.0 and getattr(src, "emitted", 0) > 0:
+                            warned.add(k)
+                            dev = getattr(src, "device", None) or ("系统默认输出" if k == "system" else "系统默认输入")
+                            self._warn(f"{'系统音源' if k == 'system' else '麦克风音源'}（{dev}）已连接但没有声音信号——请确认声音确实输出到该设备，或在左侧重新选择设备")
+                    else:
+                        silent_since.pop(k, None)
+                        warned.discard(k)
+            except Exception:
+                log.debug("silence monitor error", exc_info=True)
+
+    def _any_audio_enabled(self) -> bool:
+        if "audio_system_enabled" in self.settings or "audio_mic_enabled" in self.settings:
+            return bool(self.settings.get("audio_system_enabled", False) or self.settings.get("audio_mic_enabled", False))
+        return str(self.settings.get("audio_source", "system")) in ("system", "mic", "both")
+
+    def _audio_kind(self) -> str:
+        if "audio_system_enabled" in self.settings or "audio_mic_enabled" in self.settings:
+            return config.audio_kind(self.settings)
+        return str(self.settings.get("audio_source", "system"))
+
+    def _start_sources(self) -> None:
+        self._sources.start(
+            self._audio_kind(),
+            mic_device=self.settings.get("mic_device"),
+            system_device=self.settings.get("system_device"),
+        )
+
+    def _cleanup_failed_start(self) -> None:
+        """启动失败后的清理：停采集/收尾录音、释放模型、结束会话；调用方负责通知 stopped。"""
+        try:
+            self._stop_evt.set()
+            self._ready_evt.set()
+            self._translator_ready_evt.set()
+            self._shutdown_download_waiters()
+            self._sources.stop()
+            if self._segmenter is not None:
+                self._segmenter.stop()
+            self._finalize_recording()
+            self._whisper.release()
+            self._translator.release()
+            if self.store is not None:
+                try:
+                    self.store.end_session()
+                except Exception:
+                    pass
+        except Exception:
+            log.debug("cleanup after failed start", exc_info=True)
+        finally:
+            self._running = False
 
     def stop(self) -> None:
         if self._stop_evt.is_set():
             return
         self._stop_evt.set()
+        self._ready_evt.set()          # 释放等待就绪的调用方
+        self._translator_ready_evt.set()
         self.cancel_download()   # 停止时若仍在下载模型，一并打断
         self._shutdown_download_waiters()   # 释放正在等下载结束的初始化线程
         try:
@@ -513,10 +648,15 @@ class Pipeline:
         self.settings = dict(settings)
         # 语言设置变更：后续任务立即用新设置
         self._translate_settings = self._lang_settings()
-        # 音频来源/麦克风设备：运行中热切换采集源（不重启识别）；模型/设备仅启动时生效
-        src_changed = old.get("audio_source") != self.settings.get("audio_source")
-        mic_changed = old.get("mic_device") != self.settings.get("mic_device")
-        if (src_changed or mic_changed) and self._running:
+        # 音频来源/设备：运行中热切换采集源（不重启识别）；模型/设备仅启动时生效
+        src_changed = (
+            old.get("audio_source") != self.settings.get("audio_source")
+            or old.get("audio_system_enabled") != self.settings.get("audio_system_enabled")
+            or old.get("audio_mic_enabled") != self.settings.get("audio_mic_enabled")
+            or old.get("system_device") != self.settings.get("system_device")
+            or old.get("mic_device") != self.settings.get("mic_device")
+        )
+        if src_changed and self._running:
             self._reconfigure_audio()
         if old.get("whisper_model") != self.settings.get("whisper_model"):
             self._status("语音识别模型变更将在下次启动时生效")
@@ -527,19 +667,28 @@ class Pipeline:
             self._ensure_translator_started()
 
     def _reconfigure_audio(self) -> None:
-        """运行中切换音频来源/麦克风设备：只替换采集线程，识别与翻译不中断。"""
+        """运行中切换音频来源/设备：只替换采集线程，识别与翻译不中断。"""
         try:
             errs = self._sources.reconfigure(
-                self.settings.get("audio_source", "system"),
+                self._audio_kind(),
                 mic_device=self.settings.get("mic_device"),
+                system_device=self.settings.get("system_device"),
             )
-            for e in errs:
-                self._error(e)
-            if not self._sources.sources:
-                self._error("没有可用的音频采集源")
+            # 重新判断存活来源：开启的来源出错要明确提示（不要静默无识别）
+            want = self._sources._wanted(self._audio_kind())
+            alive = self._sources.live_sources()
+            if not want:
+                self._status("已关闭全部音频来源（不会产生新字幕）")
                 return
+            for e in errs:
+                self._error(f"音频来源启动失败：{e}")
+            if not alive:
+                self._error("当前没有可用的音频来源：请检查设备选择或重新打开音频开关")
+            elif len(alive) < len(want):
+                self._warn(f"部分音频来源不可用，当前仅使用：{', '.join(alive)}")
             self._status("已切换音频来源")
         except Exception as exc:
+            log.exception("切换音频来源失败")
             self._error(f"切换音频来源失败：{exc}")
 
     # ---- 录音记录（手动分段：开始录音 → 结束录音） ------------------------
@@ -572,7 +721,10 @@ class Pipeline:
                     "session_id": self._session_id,
                     "started_at": time.strftime("%Y-%m-%d %H:%M:%S"),
                     "offset_in_session_s": round(offset, 3),
-                    "audio_source": self.settings.get("audio_source", "system"),
+                    "audio_source": self._audio_kind(),
+                    "audio_system_enabled": bool(self.settings.get("audio_system_enabled", True)),
+                    "audio_mic_enabled": bool(self.settings.get("audio_mic_enabled", False)),
+                    "system_device": self.settings.get("system_device"),
                     "mic_device": self.settings.get("mic_device"),
                     "whisper_model": self.settings.get("whisper_model", ""),
                     "source_lang": self.settings.get("source_lang", ""),
@@ -730,7 +882,7 @@ class Pipeline:
         from .download import DownloadProgressTracker
 
         tracker = DownloadProgressTracker(model, repo, self._download_progress,
-                                          endpoint=config.HF_DEFAULT_ENDPOINT)
+                                          endpoint=config.download_endpoints()[0])
         with self._download_lock:
             self._download_trackers.append(tracker)
         return tracker
@@ -790,6 +942,13 @@ class Pipeline:
 
     def _error(self, text: str) -> None:
         self._notify(self.cb._on_error, text)
+
+    def _warn(self, text: str) -> None:
+        cb = getattr(self.cb, "_on_warn", None)
+        if cb is not None:
+            self._notify(cb, text)
+        else:
+            self._status(text)
 
     # ---- 入队 / 调度 ------------------------------------------------------
     def _enqueue_asr(self, kind: str, utt_id: int, source: str, t_start: float, t_end: float,

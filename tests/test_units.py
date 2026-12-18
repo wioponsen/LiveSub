@@ -155,7 +155,7 @@ def test_audio_reconfigure():
                 time.sleep(0.01)
 
     orig_sys, orig_mic, orig_sleep = capture.SystemAudioSource, capture.MicrophoneSource, capture.time.sleep
-    capture.SystemAudioSource = lambda q, recorder=None: (created.append(("system", None)) or FakeSrc(q, "system", recorder=recorder))
+    capture.SystemAudioSource = lambda q, device=None, recorder=None: (created.append(("system", device)) or FakeSrc(q, "system", device, recorder=recorder))
     capture.MicrophoneSource = lambda q, device=None, recorder=None: (created.append(("mic", device)) or FakeSrc(q, "mic", device, recorder=recorder))
     capture.time.sleep = lambda x: None
     try:
@@ -214,13 +214,13 @@ def test_ensure_stdio_none() -> None:
 
 
 def test_frozen_paths() -> None:
-    """模拟 PyInstaller frozen：程序目录取值应为 exe 所在目录（onedir 的 dist/LiveSub，而非 _internal）。"""
+    """模拟 PyInstaller frozen：程序目录取值应为 exe 所在目录（onedir 的 dist/LocalLiveSub，而非 _internal）。"""
     import importlib
 
     from livesub import config
 
     tmp = Path(tempfile.mkdtemp(prefix="livesub_frozen_"))
-    exe = tmp / "LiveSub.exe"
+    exe = tmp / "LocalLiveSub.exe"
     internal = tmp / "_internal"
     internal.mkdir(parents=True, exist_ok=True)
     orig_frozen = getattr(sys, "frozen", None)
@@ -254,6 +254,243 @@ def test_frozen_paths() -> None:
     print("frozen_paths: PASS")
 
 
+def test_audio_toggle_settings_migration():
+    """config：新开关设置 + 旧版 audio_source 迁移；audio_kind 计算。"""
+    import json
+    from livesub import config as cfg
+    saved_data, saved_path = cfg.DATA_DIR, cfg.SETTINGS_PATH
+    tmp = __import__("pathlib").Path(tempfile.mkdtemp())
+    old_app = cfg._APP_DIR
+    try:
+        cfg._APP_DIR = tmp
+        cfg.DATA_DIR = tmp
+        cfg.SETTINGS_PATH = tmp / "settings.json"
+        d = dict(cfg.DEFAULT_SETTINGS)
+        assert d["audio_system_enabled"] is True and d["audio_mic_enabled"] is False
+        # 旧版只有 audio_source=mic
+        cfg.SETTINGS_PATH.write_text(json.dumps({"audio_source": "mic"}), encoding="utf-8")
+        s = cfg.load_settings()
+        assert s["audio_system_enabled"] is False and s["audio_mic_enabled"] is True
+        assert cfg.audio_kind(s) == "mic"
+        cfg.SETTINGS_PATH.write_text(json.dumps({"audio_source": "both"}), encoding="utf-8")
+        s = cfg.load_settings()
+        assert s["audio_system_enabled"] is True and s["audio_mic_enabled"] is True and cfg.audio_kind(s) == "both"
+        # 新版两个开关都要保留
+        cfg.SETTINGS_PATH.write_text(json.dumps({"audio_system_enabled": False, "audio_mic_enabled": False}), encoding="utf-8")
+        s = cfg.load_settings()
+        assert cfg.audio_kind(s) == "none"
+    finally:
+        cfg._APP_DIR = old_app
+        cfg.DATA_DIR, cfg.SETTINGS_PATH = saved_data, saved_path
+    print("audio_toggle_settings_migration: PASS")
+
+
+def test_audio_device_lists():
+    """设备枚举：list_output_devices / list_microphones 在无设备环境返回空列表不抛错；过滤口径正确。"""
+    from livesub.audio import capture
+    outs = capture.list_output_devices()
+    ins = capture.list_microphones()
+    assert isinstance(outs, list) and isinstance(ins, list)
+    # fake sounddevice: only input-capable devices listed, deduped, WASAPI preferred
+    import types
+    fake = types.ModuleType("sounddevice")
+    fake.query_devices = lambda: [
+        {"name": "Speakers", "max_input_channels": 0, "hostapi": 0},
+        {"name": "Mic A", "max_input_channels": 1, "hostapi": 1, "default_samplerate": 48000},
+        {"name": "Mic A", "max_input_channels": 2, "hostapi": 0, "default_samplerate": 44100},
+        {"name": "Mic B", "max_input_channels": 1, "hostapi": 0, "default_samplerate": 48000},
+    ]
+    fake.query_hostapis = lambda: [{"name": "Windows WASAPI"}, {"name": "MME"}]
+    real_sd = sys.modules.get("sounddevice")
+    sys.modules["sounddevice"] = fake
+    try:
+        got = capture.list_microphones()
+        assert got == ["Mic A", "Mic B"], got
+        devs = capture.list_microphone_devices()
+        assert [d["name"] for d in devs] == ["Mic A", "Mic B"], devs
+        assert all(d["hostapi"] == "Windows WASAPI" for d in devs), devs
+        # key = 名称|hostapi；按 key 用索引打开，不依赖当前枚举位置
+        key_a = devs[0]["key"]
+        assert key_a == "Mic A|Windows WASAPI", key_a
+        res = capture.resolve_mic_device(key_a)
+        assert res is not None and res["index"] == 2 and res["input_device"] == 2, res
+        # 旧设置只有名称：优先 WASAPI 同名设备
+        res2 = capture.resolve_mic_device("Mic A")
+        assert res2 is not None and res2["index"] == 2, res2
+        # 设备不存在 -> None（报清晰错误）
+        assert capture.resolve_mic_device("No Such Mic|Windows WASAPI") is None
+        assert capture.resolve_mic_device(None) is None
+        assert capture.mic_db_label(key_a) == "Mic A（Windows WASAPI）"
+    finally:
+        if real_sd is not None:
+            sys.modules["sounddevice"] = real_sd
+        else:
+            sys.modules.pop("sounddevice", None)
+    print("audio_device_lists: PASS")
+
+
+def test_audio_switches_ui_and_system_device():
+    """UI：系统音源/麦克风音源开关（默认开/关）+ 设备下拉 + 保存；AudioSources 支持 system_device。"""
+    import queue as _q
+    import time as _time
+
+    from livesub.audio import capture
+
+    created = []
+
+    class FakeSrc(capture.FrameSource):
+        def __init__(self, frame_q, kind, device=None, recorder=None):
+            super().__init__(frame_q, recorder=recorder)
+            self.kind = kind
+            self.device = device
+
+        def _run(self):
+            while not self._stop.is_set():
+                _time.sleep(0.01)
+
+    orig_sys, orig_mic, orig_sleep = capture.SystemAudioSource, capture.MicrophoneSource, capture.time.sleep
+    capture.SystemAudioSource = lambda q, device=None, recorder=None: (created.append(("system", device)) or FakeSrc(q, "system", device, recorder=recorder))
+    capture.MicrophoneSource = lambda q, device=None, recorder=None: (created.append(("mic", device)) or FakeSrc(q, "mic", device, recorder=recorder))
+    capture.time.sleep = lambda x: None
+    try:
+        src = capture.AudioSources()
+        src.start("system", mic_device=None, system_device="Speakers")
+        assert created == [("system", "Speakers")] and src.sources["system"].device == "Speakers"
+        created.clear()
+        # none: 关闭全部来源
+        src.reconfigure("none")
+        assert src.sources == {} and src.live_sources() == []
+        src.reconfigure("both", mic_device="Mic A", system_device="Speakers")
+        assert sorted(src.sources) == ["mic", "system"]
+        created.clear()
+        src.reconfigure("both", mic_device="Mic A", system_device="Headphones")
+        assert created == [("system", "Headphones")]   # 只替换系统音源
+        src.stop()
+    finally:
+        capture.SystemAudioSource, capture.MicrophoneSource, capture.time.sleep = orig_sys, orig_mic, orig_sleep
+    print("audio_switches_ui_and_system_device: PASS")
+
+
+def test_mic_same_name_multi_hostapi():
+    """同名麦克风在多个 hostapi 下：按 key（名|WASAPI）枚举去重、按设备索引打开，不按名字打开。"""
+    import types
+    from livesub.audio import capture
+
+    devs = [
+        {"name": "Microphone (Logi USB Headset H340)", "max_input_channels": 2,
+         "default_samplerate": 48000, "hostapi": 1},
+        {"name": "Microphone (Logi USB Headset H340)", "max_input_channels": 2,
+         "default_samplerate": 48000, "hostapi": 0},
+    ]
+    hostapis = [{"name": "Windows WASAPI"}, {"name": "MME"}]
+    fake = types.ModuleType("sounddevice")
+    fake.query_devices = lambda device=None, kind=None: (
+        devs if device is None else devs[device] if isinstance(device, int) else devs[1]
+    )
+    fake.query_hostapis = lambda: hostapis
+    real_sd = sys.modules.get("sounddevice")
+    sys.modules["sounddevice"] = fake
+    try:
+        items = capture.list_microphone_devices()
+        assert len(items) == 1, items
+        assert items[0]["key"] == "Microphone (Logi USB Headset H340)|Windows WASAPI", items
+        assert items[0]["index"] == 1
+        res = capture.resolve_mic_device(items[0]["key"])
+        assert res["input_device"] == 1, res
+        # 旧设置里的纯设备名也能解析（优先 WASAPI，取索引而非名字）
+        assert capture.resolve_mic_device("Microphone (Logi USB Headset H340)")["input_device"] == 1
+        assert capture.mic_db_label(items[0]["key"]) == "Microphone (Logi USB Headset H340)（Windows WASAPI）"
+    finally:
+        if real_sd is not None:
+            sys.modules["sounddevice"] = real_sd
+        else:
+            sys.modules.pop("sounddevice", None)
+    print("mic_same_name_multi_hostapi: PASS")
+
+
+def test_migrate_models_empty_source_switches_dir():
+    """当前模型目录为空时，点「迁移模型…」仍可把模型目录设置为新位置（不迁移文件）。"""
+    import pathlib
+    from unittest import mock
+    from PySide6.QtWidgets import QApplication, QMessageBox
+    from livesub import config as cfg
+    from livesub.storage.store import SubtitleStore
+
+    app = QApplication.instance() or QApplication(["test"])
+    root = pathlib.Path(tempfile.mkdtemp(prefix="livesub_migempty_"))
+    app_dir = root / "app"
+    app_dir.mkdir()
+    src = app_dir / "models"
+    src.mkdir()
+    dst = root / "other" / "models"
+    saved = (cfg._APP_DIR, cfg.DATA_DIR, cfg.DB_PATH, cfg.SETTINGS_PATH, cfg.MODELS_DIR)
+    old_env = (os.environ.get("LIVESUB_DATA_DIR"), os.environ.get("LIVESUB_MODELS_DIR"))
+    os.environ.pop("LIVESUB_MODELS_DIR", None)
+    os.environ["LIVESUB_DATA_DIR"] = str(root / "data")
+    try:
+        cfg.DATA_DIR = root / "data"
+        cfg.SETTINGS_PATH = cfg.DATA_DIR / "settings.json"
+        cfg._APP_DIR = app_dir
+        cfg.MODELS_DIR = src.resolve()
+        store = SubtitleStore(os.path.join(str(root), "t.db"))
+        ctl = __import__("livesub.core.bus", fromlist=["AppController"]).AppController(store=store)
+        win = __import__("livesub.ui.main_window", fromlist=["MainWindow"]).MainWindow(ctl, store)
+        try:
+            # 确认框点「是」
+            with mock.patch.object(QMessageBox, "exec", return_value=QMessageBox.Yes), \
+                 mock.patch.object(QMessageBox, "information", return_value=QMessageBox.Ok):
+                win._run_models_migration(src, dst, switch_to=dst)
+            assert cfg.MODELS_DIR.resolve() == dst.resolve(), cfg.MODELS_DIR
+            assert dst.is_dir()
+            ptr = app_dir / cfg.MODELS_LOCATION_FILE
+            assert ptr.exists() and ptr.read_text(encoding="utf-8").strip() == str(dst.resolve())
+        finally:
+            win.shutdown_hotkeys(); win._closing = True
+            win.overlay.hide(); win.tray.hide(); win._level_timer.stop(); win.close()
+            store.close()
+    finally:
+        cfg._APP_DIR, cfg.DATA_DIR, cfg.DB_PATH, cfg.SETTINGS_PATH, cfg.MODELS_DIR = saved
+        for k, v in (("LIVESUB_DATA_DIR", old_env[0]), ("LIVESUB_MODELS_DIR", old_env[1])):
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    print("migrate_models_empty_source_switches_dir: PASS")
+
+
+def test_minimize_to_tray_and_close_quits():
+    """最小化（—）→ 隐藏到托盘继续运行；窗口关闭（✕）→ 停止引擎并退出（_quit_done）。"""
+    import pathlib
+    from PySide6.QtWidgets import QApplication, QSystemTrayIcon
+    from livesub import config as cfg
+    from livesub.core.bus import AppController
+    from livesub.storage.store import SubtitleStore
+    from livesub.ui.main_window import MainWindow
+
+    app = QApplication.instance() or QApplication(["test"])
+    root = pathlib.Path(tempfile.mkdtemp(prefix="livesub_minclose_"))
+    saved = (cfg.DATA_DIR, cfg.SETTINGS_PATH)
+    cfg.DATA_DIR = root
+    cfg.SETTINGS_PATH = root / "settings.json"
+    try:
+        cfg.ensure_dirs()
+        cfg.save_settings(dict(cfg.DEFAULT_SETTINGS))
+        store = SubtitleStore(os.path.join(str(root), "t.db"))
+        ctl = AppController(store=store)
+        win = MainWindow(ctl, store)
+        win.show(); app.processEvents()
+        win.showMinimized(); app.processEvents(); app.processEvents()
+        assert not win.isVisible() and not getattr(win, "_quit_done", False)
+        win._on_tray_activated(QSystemTrayIcon.Trigger); app.processEvents()
+        assert win.isVisible()
+        win.close(); app.processEvents()
+        assert getattr(win, "_quit_done", False) and win._closing
+        store.close()
+    finally:
+        cfg.DATA_DIR, cfg.SETTINGS_PATH = saved
+    print("minimize_to_tray_and_close_quits: PASS")
+
+
 if __name__ == "__main__":
     test_downmix()
     test_split_long_text()
@@ -261,6 +498,12 @@ if __name__ == "__main__":
     test_migrate_models_merge()
     test_set_models_dir_pointer()
     test_audio_reconfigure()
+    test_audio_toggle_settings_migration()
+    test_audio_device_lists()
+    test_audio_switches_ui_and_system_device()
+    test_mic_same_name_multi_hostapi()
+    test_migrate_models_empty_source_switches_dir()
+    test_minimize_to_tray_and_close_quits()
     test_ensure_stdio_none()
     test_frozen_paths()
     print("test_units: PASS")

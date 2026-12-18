@@ -48,7 +48,7 @@ def _download_snapshot(repo: str, model_dir, tracker=None) -> None:
     for idx, endpoint in enumerate(endpoints):
         if tracker is not None and tracker.is_cancelled:
             raise DownloadCancelled("下载已中断")
-        if idx > 0 and tracker is not None:
+        if tracker is not None and (idx > 0 or tracker.endpoint != (endpoint or "").rstrip("/")):
             tracker.reset_for_endpoint(endpoint)  # 切换站点：进度归零，UI 显示镜像地址
         kwargs = {"local_dir": str(model_dir)}
         if endpoint != config.HF_DEFAULT_ENDPOINT:
@@ -67,6 +67,7 @@ def _download_snapshot(repo: str, model_dir, tracker=None) -> None:
         try:
             # 放到后台线程执行并轮询取消：点 ✕ 后即使底层卡在网络调用里也能立即返回
             run_abortable(_call, tracker)
+            config.remember_working_endpoint(endpoint)   # 后续模型优先用这个可用站点
             return
         except DownloadCancelled:
             raise
@@ -178,7 +179,7 @@ class WhisperEngine:
                 from ..core.download import DownloadProgressTracker
 
                 tracker = DownloadProgressTracker(model_name, repo, download_cb,
-                                                  endpoint=config.HF_DEFAULT_ENDPOINT)
+                                                  endpoint=config.download_endpoints()[0])
             if tracker is not None:
                 tracker._emit(force=True)  # 立即上报一次（0%，带模型名/网址）
             try:

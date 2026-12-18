@@ -33,6 +33,14 @@ def _candidate_dirs() -> list[pathlib.Path]:
     if meipass:
         base = pathlib.Path(meipass)
         dirs += [base / "silero_vad" / "data", base / "data", base]
+    # 打包版兜底：exe 同级（程序目录）与 _internal 下的 silero_vad/data
+    try:
+        if getattr(sys, "frozen", False):
+            exe_dir = pathlib.Path(sys.executable).resolve().parent
+            for base in (exe_dir, exe_dir / "_internal"):
+                dirs += [base / "silero_vad" / "data", base / "data"]
+    except Exception:
+        pass
     # 兜底：faster-whisper 自带的 VAD 模型（形状不同，仅作最后手段）不在此处
     try:
         import site
@@ -67,6 +75,7 @@ class SileroVad:
         self.threshold = threshold
         self._session = None
         self._mode = "energy"
+        self.init_error: str | None = None      # 降级原因（None=正常/尚未尝试）
         self._state = np.zeros((2, 1, 128), dtype=np.float32)
         self._context = np.zeros((1, ONNX_CONTEXT), dtype=np.float32)
         self._sr = np.array(SAMPLE_RATE, dtype=np.int64)
@@ -78,6 +87,7 @@ class SileroVad:
     def _init_onnx(self) -> None:
         path = _find_onnx()
         if path is None:
+            self.init_error = "找不到 silero_vad.onnx（silero-vad 包未正确安装/打包）"
             return
         try:
             import onnxruntime as ort
@@ -88,9 +98,11 @@ class SileroVad:
             self._session = ort.InferenceSession(str(path), sess_options=opts, providers=["CPUExecutionProvider"])
             self._mode = "onnx"
             self.reset()
-        except Exception:
+            self.init_error = None
+        except Exception as exc:
             self._session = None
             self._mode = "energy"
+            self.init_error = f"onnxruntime 无法加载 {path.name}：{exc}"
 
     @property
     def mode(self) -> str:

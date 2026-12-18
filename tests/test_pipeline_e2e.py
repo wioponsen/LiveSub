@@ -153,7 +153,7 @@ def run_e2e(wav_path: str, whisper_model: str = "small", device: str = "cpu") ->
     # 等模型加载完成后再开始喂帧（模拟采集源在 pipeline 就绪后启动）
     _orig_sources_start = pipe._sources.start
 
-    def _delayed_start(kind, mic_device=None):
+    def _delayed_start(kind, mic_device=None, system_device=None):
         fake.start()
 
     pipe._sources.sources = {"system": fake}

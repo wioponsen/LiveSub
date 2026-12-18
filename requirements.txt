@@ -1,4 +1,4 @@
-# LiveSub 依赖（Python 3.10+，Windows）
+# LocalLiveSub 依赖（Python 3.10+，Windows）
 # 语音识别：faster-whisper（内含 CTranslate2，GPU 走 cuDNN/cuBLAS）
 faster-whisper>=1.0.3
 # 翻译：CTranslate2 + SentencePiece

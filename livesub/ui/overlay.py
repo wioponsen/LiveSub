@@ -39,7 +39,7 @@ class OverlayBar(QWidget):
 
     # ---- UI ---------------------------------------------------------------
     def _build_ui(self) -> None:
-        self.setWindowTitle("LiveSub 字幕条")
+        self.setWindowTitle("LocalLiveSub 字幕条")
         self.setObjectName("overlayRoot")
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WA_ShowWithoutActivating, True)

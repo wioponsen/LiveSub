@@ -9,7 +9,7 @@ from pathlib import Path
 
 from . import __version__ as _pkg_version
 
-APP_NAME = "LiveSub"
+APP_NAME = "LocalLiveSub"
 MODELS_LOCATION_FILE = "models_location.txt"   # 程序目录下记录“模型目录在哪”的小文件（选填）
 
 
@@ -48,7 +48,7 @@ def _resolve_app_dir() -> Path:
     """程序目录。
 
     - 源码运行：livesub/ 包的上一级（项目根目录）。
-    - 打包运行（sys.frozen）：exe 所在目录（PyInstaller --onedir 时是 dist/LiveSub，
+    - 打包运行（sys.frozen）：exe 所在目录（PyInstaller --onedir 时是 dist/LocalLiveSub，
       代码/resources 在 _internal 里；--onefile 时是 exe 临时解包目录的上一级）。
       这样 livesub.db / settings.json / record / models 与 exe 放在同一层，用户容易找到。
     """
@@ -143,16 +143,18 @@ def set_models_dir(new_dir: str | Path) -> Path:
 
 
 def legacy_models_dir() -> Path | None:
-    """旧版本的模型目录：%LOCALAPPDATA%\\LiveSub\\models（仅当存在且有内容时返回）。"""
+    """旧版本的模型目录（%LOCALAPPDATA%\\LiveSub\\models 或 %LOCALAPPDATA%\\LocalLiveSub\\models，
+    仅当存在且有内容时返回）。旧名 LiveSub 的目录也兼容检测。"""
     base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
-    legacy = Path(base) / APP_NAME / "models"
-    try:
-        if legacy.resolve() == MODELS_DIR.resolve():
-            return None
-        if legacy.is_dir() and any(legacy.iterdir()):
-            return legacy
-    except OSError:
-        pass
+    for name in (APP_NAME, "LiveSub"):
+        legacy = Path(base) / name / "models"
+        try:
+            if legacy.resolve() == MODELS_DIR.resolve():
+                continue
+            if legacy.is_dir() and any(legacy.iterdir()):
+                return legacy
+        except OSError:
+            continue
     return None
 
 
@@ -358,7 +360,11 @@ NLLB_TO_WHISPER = {v: k for k, v in WHISPER_TO_NLLB.items()}
 # 默认设置
 # ---------------------------------------------------------------------------
 DEFAULT_SETTINGS: dict = {
-    "audio_source": "system",        # system | mic | both
+    "audio_source": "system",        # 兼容旧版：根据音频开关推导（system | mic | both | none）
+    "audio_system_enabled": True,    # 系统音源开关（采集系统输出声音）
+    "audio_mic_enabled": False,      # 麦克风音源开关（采集麦克风输入）
+    "system_device": None,           # 系统音源设备（loopback 输出设备名；None=跟随系统默认输出）
+    "mic_device": None,              # 麦克风设备名（None=系统默认输入）
     "translation_enabled": True,     # 实时翻译开关（关闭后仅显示识别原文；运行中可切换）
     "whisper_model": "large-v3-turbo",
     "source_lang": "自动检测",
@@ -460,17 +466,54 @@ def mirror_endpoints() -> list[str]:
     return out
 
 
+# 运行时记住「最近一次成功下载使用的站点」：一旦官方站失败并镜像成功，后续下载
+# （例如第二个模型/NLLB）优先直接用该镜像，不再每个模型都先卡官方站等超时。
+# 放在模块级而不用 settings.json：进程内有效，重启后重新从官方站开始探测。
+_PREFERRED_ENDPOINT: str | None = None
+
+
+def preferred_endpoint() -> str | None:
+    """当前优先使用的站点（None 表示还没探测过，按官方站优先）。"""
+    return _PREFERRED_ENDPOINT
+
+
+def remember_working_endpoint(endpoint: str | None) -> None:
+    """记录最近一次成功下载使用的站点（官方站/镜像）。"""
+    global _PREFERRED_ENDPOINT
+    if endpoint:
+        _PREFERRED_ENDPOINT = str(endpoint).rstrip("/")
+
+
+def reset_preferred_endpoint() -> None:
+    """清除记住的站点（测试/重新探测用）。"""
+    global _PREFERRED_ENDPOINT
+    _PREFERRED_ENDPOINT = None
+
+
 def download_endpoints() -> list[str]:
-    """下载模型的站点尝试顺序：官方站在前（None 表示默认），随后是镜像列表。"""
-    return [HF_DEFAULT_ENDPOINT] + mirror_endpoints()
+    """下载模型的站点尝试顺序。
+
+    - 若之前已有站点成功下载（preferred），把它放第一位；其余站点（官方站 + 镜像列表）
+      按「镜像列表中该站点之后/之前的顺序」补齐，保证该站点失败时还能回退到其它站点。
+    - 否则默认：官方站在前（None 表示默认），随后是镜像列表。
+    """
+    mirrors = mirror_endpoints()
+    all_eps = [HF_DEFAULT_ENDPOINT] + mirrors
+    pref = _PREFERRED_ENDPOINT
+    if pref and pref in all_eps:
+        return [pref] + [e for e in all_eps if e != pref]
+    if pref:
+        # 记住的镜像已从配置文件删掉：仍优先试一次，再按原顺序回退
+        return [pref] + all_eps
+    return all_eps
 
 
 # ---- 软件元信息（关于页面 / 版本号）--------------------------------------
 APP_VERSION = _pkg_version
-APP_DESCRIPTION = "本地 AI 实时字幕 / 实时翻译桌面应用：音频采集 → VAD 断句 → Whisper 语音识别 → NLLB 翻译 → 悬浮字幕条 / 字幕记录导出，全程离线。"
+APP_DESCRIPTION = "LocalLiveSub — 本地 AI 实时字幕 / 实时翻译桌面应用：音频采集 → VAD 断句 → Whisper 语音识别 → NLLB 翻译 → 悬浮字幕条 / 字幕记录导出，全程离线。"
 AUTHOR_NAME = "wioponsen"
 AUTHOR_EMAIL = "wioponsen@gmail.com"
-AUTHOR_HOMEPAGE = "https://wioponsen.github.io/"
+AUTHOR_HOMEPAGE = "https://github.com/wioponsen/LocalLiveSub"
 # 致谢：使用的开源项目（名称, 用途/许可说明）
 OPEN_SOURCE_CREDITS: list[tuple[str, str]] = [
     ("faster-whisper / CTranslate2", "语音识别与翻译推理引擎（MIT）"),
@@ -495,16 +538,36 @@ def ensure_dirs() -> None:
 
 
 def load_settings() -> dict:
-    """读取设置，缺失项用默认值补齐。"""
+    """读取设置，缺失项用默认值补齐（兼容旧版 audio_source 设置）。"""
     settings = dict(DEFAULT_SETTINGS)
     try:
         if SETTINGS_PATH.exists():
             stored = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
             if isinstance(stored, dict):
                 settings.update({k: v for k, v in stored.items() if k in DEFAULT_SETTINGS})
+                # 旧版设置只有 audio_source（system/mic/both），没有两个开关：
+                # 老用户如果选过 mic / both，要保留其选择，不能直接落到默认（仅系统音源）
+                if "audio_system_enabled" not in stored and "audio_mic_enabled" not in stored:
+                    legacy = str(stored.get("audio_source") or "system")
+                    settings["audio_system_enabled"] = legacy in ("system", "both")
+                    settings["audio_mic_enabled"] = legacy in ("mic", "both")
     except Exception:
         pass
     return settings
+
+
+def audio_kind(settings: dict | None = None) -> str:
+    """根据两个音频开关计算采集类型：system | mic | both | none。"""
+    s = settings if settings is not None else load_settings()
+    sys_on = bool(s.get("audio_system_enabled", False))
+    mic_on = bool(s.get("audio_mic_enabled", False))
+    if sys_on and mic_on:
+        return "both"
+    if sys_on:
+        return "system"
+    if mic_on:
+        return "mic"
+    return "none"
 
 
 def save_settings(settings: dict) -> None:

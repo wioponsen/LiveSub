@@ -74,7 +74,7 @@ def main() -> int:
     pipe = Pipeline(settings, store, _Collector())
     fake = FakeCapture(pipe._sources.frame_q, wav)
     pipe._sources.sources = {"system": fake}
-    pipe._sources.start = lambda kind, mic_device=None: fake.start()  # type: ignore
+    pipe._sources.start = lambda kind, mic_device=None, system_device=None: fake.start()  # type: ignore
     pipe._sources.errors = lambda: []  # type: ignore
     col = pipe.cb
     pipe.start()
