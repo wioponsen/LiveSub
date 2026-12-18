@@ -13,7 +13,7 @@ from PySide6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QPushButton,
     QComboBox, QCheckBox, QSlider, QListWidget, QListWidgetItem, QFrame, QFileDialog,
     QMessageBox, QSizePolicy, QApplication, QSystemTrayIcon, QMenu, QProgressBar,
-    QDialog, QDialogButtonBox, QTextBrowser, QKeySequenceEdit,
+    QDialog, QDialogButtonBox, QTextBrowser, QKeySequenceEdit, QSpinBox,
 )
 
 from .. import config
@@ -362,6 +362,80 @@ class HotkeyDialog(QDialog):
         super().accept()
 
 
+
+class SliderSpin(QWidget):
+    """滑块 + 右侧数值框（固定搭配）：拖动滑块更新数值框，编辑数值框同步滑块。"""
+
+    valueChanged = Signal(int)
+
+    def __init__(self, minimum: int, maximum: int, step: int = 1, suffix: str = "",
+                 parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(6)
+        self.slider = QSlider(Qt.Horizontal)
+        self.slider.setRange(minimum, maximum)
+        self.slider.setSingleStep(step)
+        self.spin = QSpinBox()
+        self.spin.setRange(minimum, maximum)
+        self.spin.setSingleStep(step)
+        if suffix:
+            self.spin.setSuffix(suffix)
+        self.spin.setFixedWidth(72)
+        self.spin.setAlignment(Qt.AlignRight)
+        self.spin.setButtonSymbols(QSpinBox.NoButtons)
+        lay.addWidget(self.slider, 1)
+        lay.addWidget(self.spin, 0)
+        self._syncing = False
+        self.slider.valueChanged.connect(self._on_slider)
+        self.spin.valueChanged.connect(self._on_spin)
+
+    def _on_slider(self, v: int) -> None:
+        if self._syncing:
+            return
+        self._syncing = True
+        try:
+            self.spin.setValue(int(v))
+        finally:
+            self._syncing = False
+        self.valueChanged.emit(int(v))
+
+    def _on_spin(self, v: int) -> None:
+        if self._syncing:
+            return
+        self._syncing = True
+        try:
+            self.slider.setValue(int(v))
+        finally:
+            self._syncing = False
+        self.valueChanged.emit(int(v))
+
+    def value(self) -> int:
+        return int(self.spin.value())
+
+    def setValue(self, v: int) -> None:
+        self._syncing = True
+        try:
+            self.slider.setValue(int(v))
+            self.spin.setValue(int(v))
+        finally:
+            self._syncing = False
+
+    def setToolTip(self, text: str) -> None:  # noqa: N802
+        self.slider.setToolTip(text)
+        self.spin.setToolTip(text)
+
+    def setEnabled(self, enabled: bool) -> None:  # noqa: N802
+        super().setEnabled(enabled)
+        self.slider.setEnabled(enabled)
+        self.spin.setEnabled(enabled)
+
+    def blockSignals(self, b: bool) -> bool:  # noqa: N802
+        self.slider.blockSignals(b)
+        self.spin.blockSignals(b)
+        return super().blockSignals(b)
+
 class MainWindow(QMainWindow):
     def __init__(self, controller: AppController, store: SubtitleStore) -> None:
         super().__init__()
@@ -608,22 +682,35 @@ class MainWindow(QMainWindow):
         row += 1
 
         grid.addWidget(QLabel("断句静音 (ms)"), row, 0)
-        self.silence_slider = QSlider(Qt.Horizontal)
-        self.silence_slider.setRange(300, 2000)
-        self.silence_slider.setSingleStep(50)
-        grid.addWidget(self.silence_slider, row, 1)
+        self.silence_ctrl = SliderSpin(300, 2000, 50, " ms")
+        self.silence_ctrl.setToolTip(
+            "VAD 静音容忍：连续静音超过这个时长就判为「句子结束」。\n"
+            "调小出句更快，调大更不容易把一句话切断。"
+        )
+        self.silence_slider = self.silence_ctrl
+        grid.addWidget(self.silence_ctrl, row, 1)
         row += 1
 
         grid.addWidget(QLabel("句子合并窗口 (ms)"), row, 0)
-        self.merge_slider = QSlider(Qt.Horizontal)
-        self.merge_slider.setRange(0, 3000)
-        self.merge_slider.setSingleStep(100)
-        self.merge_slider.setToolTip(
+        self.merge_ctrl = SliderSpin(0, 3000, 100, " ms")
+        self.merge_ctrl.setToolTip(
             "说话中换气/逗号处的短暂停顿，只要不超过这个窗口就并成同一句；\n"
             "0 = 不合并（停顿达到「断句静音」即断句）。\n"
             "一句话总被切成几段时，把它调大（例如 1000–1500ms）。"
         )
-        grid.addWidget(self.merge_slider, row, 1)
+        self.merge_slider = self.merge_ctrl
+        grid.addWidget(self.merge_ctrl, row, 1)
+        row += 1
+
+        grid.addWidget(QLabel("半句刷新 (ms)"), row, 0)
+        self.partial_ctrl = SliderSpin(300, 3000, 100, " ms")
+        self.partial_ctrl.setToolTip(
+            "说话过程中「正在说的半句」重新识别并刷新的间隔；\n"
+            "调小预览更新更勤但更吃 CPU/GPU，调大更省资源但半句刷新更慢。\n"
+            "不影响句子结束后的最终结果（由「断句静音」决定）。"
+        )
+        self.partial_slider = self.partial_ctrl
+        grid.addWidget(self.partial_ctrl, row, 1)
         row += 1
 
         lay.addLayout(grid)
@@ -672,17 +759,24 @@ class MainWindow(QMainWindow):
         grid.setColumnStretch(1, 1)
 
         grid.addWidget(QLabel("字号"), 0, 0)
-        self.font_slider = QSlider(Qt.Horizontal)
-        self.font_slider.setRange(14, 72)
-        self.font_slider.setToolTip("悬浮字幕条字号（解锁后滚轮也能调）")
-        grid.addWidget(self.font_slider, 0, 1)
+        self.font_ctrl = SliderSpin(14, 72, 1, " px")
+        self.font_ctrl.setToolTip("悬浮字幕条字号（解锁后滚轮也能调）")
+        self.font_slider = self.font_ctrl
+        grid.addWidget(self.font_ctrl, 0, 1)
 
-        grid.addWidget(QLabel("不透明度"), 1, 0)
-        self.opacity_slider = QSlider(Qt.Horizontal)
-        self.opacity_slider.setRange(20, 100)
-        grid.addWidget(self.opacity_slider, 1, 1)
+        grid.addWidget(QLabel("背景不透明度"), 1, 0)
+        self.opacity_ctrl = SliderSpin(0, 100, 1, " %")
+        self.opacity_ctrl.setToolTip("字幕条背景（底色面板）的不透明度；调到 0 为纯透明背景（只显示文字）")
+        self.opacity_slider = self.opacity_ctrl
+        grid.addWidget(self.opacity_ctrl, 1, 1)
 
-        grid.addWidget(QLabel("原文颜色"), 2, 0)
+        grid.addWidget(QLabel("文字不透明度"), 2, 0)
+        self.text_opacity_ctrl = SliderSpin(20, 100, 1, " %")
+        self.text_opacity_ctrl.setToolTip("原文与译文文字的不透明度；默认 100%（清晰可读），可单独调淡文字")
+        self.text_opacity_slider = self.text_opacity_ctrl
+        grid.addWidget(self.text_opacity_ctrl, 2, 1)
+
+        grid.addWidget(QLabel("原文颜色"), 3, 0)
         src_row = QHBoxLayout()
         src_row.setSpacing(6)
         self._src_color_btns: dict[str, QPushButton] = {}
@@ -690,9 +784,9 @@ class MainWindow(QMainWindow):
             self._src_color_btns[hex_color] = self._make_color_btn(
                 name, hex_color, self._on_src_color_picked, src_row)
         src_row.addStretch(1)
-        grid.addLayout(src_row, 2, 1)
+        grid.addLayout(src_row, 3, 1)
 
-        grid.addWidget(QLabel("译文颜色"), 3, 0)
+        grid.addWidget(QLabel("译文颜色"), 4, 0)
         tr_row = QHBoxLayout()
         tr_row.setSpacing(6)
         self._color_btns: dict[str, QPushButton] = {}
@@ -700,7 +794,7 @@ class MainWindow(QMainWindow):
             self._color_btns[hex_color] = self._make_color_btn(
                 name, hex_color, self._on_tr_color_picked, tr_row)
         tr_row.addStretch(1)
-        grid.addLayout(tr_row, 3, 1)
+        grid.addLayout(tr_row, 4, 1)
         lay.addLayout(grid)
 
         self.lock_overlay_cb = QCheckBox("锁定字幕条 ")
@@ -1059,10 +1153,12 @@ class MainWindow(QMainWindow):
         self.device_combo.currentIndexChanged.connect(self._save_ui_settings)
         self.src_combo.currentIndexChanged.connect(self._save_ui_settings)
         self.tgt_combo.currentIndexChanged.connect(self._save_ui_settings)
-        self.silence_slider.valueChanged.connect(self._save_ui_settings)
-        self.merge_slider.valueChanged.connect(self._save_ui_settings)
-        self.font_slider.valueChanged.connect(self._save_ui_settings)
-        self.opacity_slider.valueChanged.connect(self._save_ui_settings)
+        self.silence_ctrl.valueChanged.connect(self._save_ui_settings)
+        self.merge_ctrl.valueChanged.connect(self._save_ui_settings)
+        self.partial_ctrl.valueChanged.connect(self._save_ui_settings)
+        self.font_ctrl.valueChanged.connect(self._save_ui_settings)
+        self.opacity_ctrl.valueChanged.connect(self._save_ui_settings)
+        self.text_opacity_ctrl.valueChanged.connect(self._save_ui_settings)
         self.lock_overlay_cb.toggled.connect(self._on_lock_overlay_toggled)
         self.show_source_cb.toggled.connect(self._save_ui_settings)
         self.translate_cb.toggled.connect(self._on_translate_cb_toggled)
@@ -1071,8 +1167,8 @@ class MainWindow(QMainWindow):
     def _apply_settings_to_ui(self) -> None:
         s = self.ctl.settings
         widgets = [self.system_switch, self.mic_switch, self.system_combo, self.mic_combo, self.model_combo, self.device_combo,
-                   self.src_combo, self.tgt_combo, self.silence_slider, self.merge_slider, self.font_slider,
-                   self.opacity_slider, self.lock_overlay_cb, self.show_source_cb,
+                   self.src_combo, self.tgt_combo, self.silence_ctrl, self.merge_ctrl, self.partial_ctrl,
+                   self.font_ctrl, self.opacity_ctrl, self.text_opacity_ctrl, self.lock_overlay_cb, self.show_source_cb,
                    self.asr_cb, self.translate_cb]
         for w in widgets:
             w.blockSignals(True)
@@ -1092,10 +1188,12 @@ class MainWindow(QMainWindow):
             self.src_combo.setCurrentIndex(max(0, idx))
             idx = self.tgt_combo.findText(s.get("target_lang", "中文（简体）"))
             self.tgt_combo.setCurrentIndex(max(0, idx))
-            self.silence_slider.setValue(int(s.get("vad_silence_ms", 600)))
-            self.merge_slider.setValue(int(s.get("merge_gap_ms", 0)))
-            self.font_slider.setValue(int(s.get("overlay_font_size", 26)))
-            self.opacity_slider.setValue(int(float(s.get("overlay_opacity", 0.72)) * 100))
+            self.silence_ctrl.setValue(int(s.get("vad_silence_ms", 600)))
+            self.merge_ctrl.setValue(int(s.get("merge_gap_ms", 0)))
+            self.partial_ctrl.setValue(int(s.get("partial_interval_ms", 900)))
+            self.font_ctrl.setValue(int(s.get("overlay_font_size", 26)))
+            self.opacity_ctrl.setValue(int(float(s.get("overlay_opacity", 0.72)) * 100))
+            self.text_opacity_ctrl.setValue(int(float(s.get("overlay_text_opacity", 1.0)) * 100))
             self._sync_color_buttons(self._src_color_btns, str(s.get("overlay_source_color", "#A9BAC4")), "#A9BAC4")
             self._sync_color_buttons(self._color_btns, str(s.get("overlay_text_color", "#FFFFFF")), "#FFFFFF")
             self.lock_overlay_cb.setChecked(bool(s.get("overlay_locked", True)))
@@ -1120,10 +1218,12 @@ class MainWindow(QMainWindow):
             "device": self.device_combo.currentData(),
             "source_lang": self.src_combo.currentText(),
             "target_lang": self.tgt_combo.currentText(),
-            "vad_silence_ms": self.silence_slider.value(),
-            "merge_gap_ms": self.merge_slider.value(),
-            "overlay_font_size": self.font_slider.value(),
-            "overlay_opacity": self.opacity_slider.value() / 100.0,
+            "vad_silence_ms": self.silence_ctrl.value(),
+            "merge_gap_ms": self.merge_ctrl.value(),
+            "partial_interval_ms": self.partial_ctrl.value(),
+            "overlay_font_size": self.font_ctrl.value(),
+            "overlay_opacity": self.opacity_ctrl.value() / 100.0,
+            "overlay_text_opacity": self.text_opacity_ctrl.value() / 100.0,
             "overlay_source_color": self._selected_color(self._src_color_btns, "#A9BAC4"),
             "overlay_text_color": self._selected_color(self._color_btns, "#FFFFFF"),
             "overlay_width_ratio": float(self.ctl.settings.get("overlay_width_ratio", 0.86)),

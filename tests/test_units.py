@@ -491,6 +491,232 @@ def test_minimize_to_tray_and_close_quits():
     print("minimize_to_tray_and_close_quits: PASS")
 
 
+def test_slider_spin_sync_and_partial_interval():
+    """滑块+数值框联动：拖动滑块更新数值框、编辑数值框更新滑块，并持久化；partial_interval_ms 可调。"""
+    import pathlib
+    from PySide6.QtWidgets import QApplication
+    from livesub import config as cfg
+    from livesub.core.bus import AppController
+    from livesub.storage.store import SubtitleStore
+    from livesub.ui.main_window import MainWindow, SliderSpin
+
+    app = QApplication.instance() or QApplication(["test"])
+    root = pathlib.Path(tempfile.mkdtemp(prefix="livesub_slider_"))
+    saved = (cfg.DATA_DIR, cfg.SETTINGS_PATH)
+    cfg.DATA_DIR = root
+    cfg.SETTINGS_PATH = root / "settings.json"
+    try:
+        cfg.ensure_dirs()
+        cfg.save_settings(dict(cfg.DEFAULT_SETTINGS))
+        store = SubtitleStore(os.path.join(str(root), "t.db"))
+        ctl = AppController(store=store)
+        win = MainWindow(ctl, store)
+        try:
+            assert isinstance(win.partial_ctrl, SliderSpin)
+            assert win.partial_ctrl.value() == 900
+            win.partial_ctrl.slider.setValue(1500); app.processEvents()
+            assert win.partial_ctrl.spin.value() == 1500 and ctl.settings["partial_interval_ms"] == 1500
+            win.partial_ctrl.spin.setValue(1200); app.processEvents()
+            assert win.partial_ctrl.slider.value() == 1200 and ctl.settings["partial_interval_ms"] == 1200
+            win.silence_ctrl.spin.setValue(800); app.processEvents()
+            assert win.silence_ctrl.slider.value() == 800 and ctl.settings["vad_silence_ms"] == 800
+            win.merge_ctrl.spin.setValue(1200); app.processEvents()
+            assert win.merge_ctrl.slider.value() == 1200 and ctl.settings["merge_gap_ms"] == 1200
+            win.font_ctrl.spin.setValue(40); app.processEvents()
+            assert ctl.settings["overlay_font_size"] == 40
+            assert win.opacity_ctrl.slider.minimum() == 0, "背景不透明度最低应可到 0（纯透明）"
+            win.opacity_ctrl.spin.setValue(0); app.processEvents()
+            assert abs(ctl.settings["overlay_opacity"] - 0.0) < 1e-6
+            win.opacity_ctrl.spin.setValue(50); app.processEvents()
+            assert abs(ctl.settings["overlay_opacity"] - 0.5) < 1e-6
+            assert win.text_opacity_ctrl.value() == 100
+            win.text_opacity_ctrl.spin.setValue(70); app.processEvents()
+            assert abs(ctl.settings["overlay_text_opacity"] - 0.7) < 1e-6
+            assert abs(ctl.settings["overlay_opacity"] - 0.5) < 1e-6  # 背景不透明度不受影响
+            win._apply_settings_to_ui(); app.processEvents()
+            assert win.partial_ctrl.spin.value() == 1200 and win.partial_ctrl.slider.value() == 1200
+            from livesub.ui.styles import OVERLAY_TEXT_COLORS
+            colors = {h.upper() for _, h in OVERLAY_TEXT_COLORS}
+            assert {"#000000", "#FFFFFF", "#FF3B30", "#007AFF", "#34C759"}.issubset(colors), colors
+            assert all(h in win._src_color_btns and h in win._color_btns for _, h in OVERLAY_TEXT_COLORS)
+        finally:
+            win.shutdown_hotkeys(); win._closing = True
+            win.overlay.hide(); win.tray.hide(); win._level_timer.stop(); win.close()
+            store.close()
+    finally:
+        cfg.DATA_DIR, cfg.SETTINGS_PATH = saved
+    print("slider_spin_sync_and_partial_interval: PASS")
+
+
+
+
+def test_translate_optimization():
+    """翻译侧优化回归（不依赖模型/网络）：
+    - partial 翻译任务只保留每个语音段最新一条，final 完整句始终排队翻译；
+    - 跳过不必要的翻译（同语种 / 纯数字符号）时不调用 NLLB，但字幕照常显示（原文作为译文）；
+    - 指定源语言 == 目标语言时启动不加载翻译模型。
+    """
+    import threading
+    import time
+
+    from livesub import config
+    from livesub.core.models import SubtitleSegment
+    from livesub.core.pipeline import Pipeline
+    from livesub.storage.store import SubtitleStore
+
+    class _Col:
+        def __init__(self):
+            self.partials, self.asr, self.finals, self.errors = [], [], [], []
+            self.status, self.started, self.stopped = [], False, False
+
+        def _on_partial(self, s): self.partials.append(s)
+        def _on_asr_final(self, s): self.asr.append(s)
+        def _on_final(self, s): self.finals.append(s)
+        def _on_status(self, t): self.status.append(t)
+        def _on_progress(self, t): pass
+        def _on_error(self, t): self.errors.append(t)
+        def _on_warn(self, t): pass
+        def _on_level(self, v): pass
+        def _on_started(self): self.started = True
+        def _on_stopped(self): self.stopped = True
+        def _on_session(self, sid): pass
+        def _on_download_progress(self, info): pass
+
+    class _Trans:
+        device = "cpu"
+        loaded = True
+
+        def __init__(self):
+            self.calls = []
+            self.load_called = False
+
+        def load(self, *a, **k):
+            self.load_called = True
+
+        def release(self):
+            self.loaded = False
+
+        def translate(self, text, src, tgt):
+            self.calls.append((text, src, tgt))
+            return "译:" + text
+
+    class _Src:
+        def __init__(self):
+            import threading
+            self.error = None
+            self.last_level = 0.1
+            self.emitted = 0
+            self._thread = threading.Thread(target=lambda: time.sleep(0.2), daemon=True)
+
+        def start(self): self._thread.start()
+        def stop(self): pass
+
+    def _mk(settings):
+        db = os.path.join(tempfile.mkdtemp(prefix="livesub_opt_"), "t.db")
+        store = SubtitleStore(db)
+        col = _Col()
+        p = Pipeline(settings, store, col)
+        return p, store, col
+
+    base = dict(config.DEFAULT_SETTINGS)
+    base.update({"whisper_model": "small", "device": "cpu", "translation_enabled": True,
+                 "audio_system_enabled": True, "audio_mic_enabled": False})
+
+    # 1) 同语种：_translator_needed False；_needs_translation 判断
+    p, store, col = _mk(dict(base, source_lang="中文", target_lang="中文（简体）"))
+    assert p._translator_needed() is False
+    nt = Pipeline._needs_translation
+    assert nt("hello", "eng_Latn", "zho_Hans") is True
+    assert nt("你好", "zho_Hans", "zho_Hans") is False
+    assert nt("2024 100%", "eng_Latn", "zho_Hans") is False
+    assert nt("", "eng_Latn", "zho_Hans") is False
+
+    # 2) 同语种启动不加载翻译模型（启动后可进入运行态）
+    p._whisper.load = lambda *a, **k: None
+    tr = _Trans()
+    tr.loaded = False
+    p._translator = tr
+    p._sources.start = lambda *a, **k: p._sources.sources.update({"system": _Src()})
+    p._sources.live_sources = lambda: ["system"]
+    p._sources.errors = lambda: []
+    p.start()
+    t0 = time.time()
+    while not col.started and not col.errors and time.time() - t0 < 5:
+        time.sleep(0.05)
+    assert col.started, (col.errors, col.status)
+    assert tr.load_called is False
+    p.stop()
+    assert col.stopped
+    assert tr.load_called is False, "同语种启动不应加载翻译模型"
+    store.close()
+
+    # 3) 翻译队列：partial 只保留最新；final 始终排队且作废未翻 partial
+    p, store, col = _mk(dict(base, source_lang="English", target_lang="中文（简体）"))
+    segs = [SubtitleSegment(text=f"partial v{i}", is_final=False, extra={"utt_id": 7}) for i in range(1, 5)]
+    for i, sg in enumerate(segs, 1):
+        p._enqueue_translate({"kind": "partial", "utt_id": 7, "seg": sg, "src_lang": "en",
+                              "tgt_code": "zho_Hans", "tgt_disp": "中文（简体）", "seq": i})
+    fin = SubtitleSegment(text="final complete sentence", is_final=True, extra={"utt_id": 7})
+    p._enqueue_translate({"kind": "final", "utt_id": 7, "seg": fin, "src_lang": "en",
+                          "tgt_code": "zho_Hans", "tgt_disp": "中文（简体）"})
+    with p._tr_cv:
+        assert 7 not in p._tr_partials
+        assert len(p._tr_finals) == 1 and p._tr_finals[0]["seg"] is fin
+        p._tr_finals.clear()
+
+    # 4) 跳过同语种翻译：不调用 NLLB，原文作为译文，final 回填 DB 并推送
+    p, store, col = _mk(dict(base, source_lang="自动检测", target_lang="中文（简体）"))
+    p._running = True
+    p._session_id = store.start_session("auto", "zho_Hans", "small")
+    p._translator = _Trans()
+    seg = SubtitleSegment(text="大家好，欢迎参加今天会议", language="zh", is_final=True,
+                          t_start=0.0, t_end=1.0, ts=time.time(), session_id=p._session_id)
+    seg.seg_id = store.add_segment(p._session_id, 0.0, 1.0, "system", "zh", seg.text, "", ts=seg.ts)
+    p._enqueue_translate({"kind": "final", "utt_id": 1, "seg": seg, "src_lang": "zh",
+                          "tgt_code": "zho_Hans", "tgt_disp": "中文（简体）"})
+    th = threading.Thread(target=p._translate_worker, daemon=True)
+    th.start()
+    t0 = time.time()
+    while not col.finals and time.time() - t0 < 3:
+        time.sleep(0.05)
+    p._stop_evt.set()
+    with p._tr_cv:
+        p._tr_cv.notify_all()
+    th.join(timeout=2)
+    assert p._translator.calls == []
+    assert col.finals and col.finals[0].translation == seg.text
+    rows = store.get_segments(p._session_id)
+    assert rows[0]["text"] == seg.text and rows[0]["translation"] == seg.text
+    store.close()
+
+    # 5) 真实翻译路径：partial 只翻最新一版；迟到旧 partial 译文不推；final 完整句翻译并推送
+    p, store, col = _mk(dict(base, source_lang="English", target_lang="中文（简体）"))
+    p._running = True
+    p._session_id = store.start_session("en", "zho_Hans", "small")
+    p._translator = _Trans()
+    p._enqueue_translate({"kind": "partial", "utt_id": 9, "seg": SubtitleSegment(text="latest partial", is_final=False, extra={"utt_id": 9}),
+                          "src_lang": "en", "tgt_code": "zho_Hans", "tgt_disp": "中文（简体）", "seq": 10})
+    fin2 = SubtitleSegment(text="final complete sentence", language="en", is_final=True,
+                           t_start=0.0, t_end=2.0, ts=time.time(), session_id=p._session_id)
+    fin2.seg_id = store.add_segment(p._session_id, 0.0, 2.0, "system", "en", fin2.text, "", ts=fin2.ts)
+    p._enqueue_translate({"kind": "final", "utt_id": 9, "seg": fin2, "src_lang": "en",
+                          "tgt_code": "zho_Hans", "tgt_disp": "中文（简体）"})
+    th = threading.Thread(target=p._translate_worker, daemon=True)
+    th.start()
+    t0 = time.time()
+    while not col.finals and time.time() - t0 < 3:
+        time.sleep(0.05)
+    p._stop_evt.set()
+    with p._tr_cv:
+        p._tr_cv.notify_all()
+    th.join(timeout=2)
+    assert [c[0] for c in p._translator.calls] == ["final complete sentence"], p._translator.calls
+    assert col.finals and col.finals[0].translation == "译:final complete sentence"
+    assert all(x.text != "latest partial" for x in col.partials)
+    store.close()
+    print("translate_optimization: PASS")
+
+
 if __name__ == "__main__":
     test_downmix()
     test_split_long_text()
@@ -504,6 +730,8 @@ if __name__ == "__main__":
     test_mic_same_name_multi_hostapi()
     test_migrate_models_empty_source_switches_dir()
     test_minimize_to_tray_and_close_quits()
+    test_slider_spin_sync_and_partial_interval()
+    test_translate_optimization()
     test_ensure_stdio_none()
     test_frozen_paths()
     print("test_units: PASS")

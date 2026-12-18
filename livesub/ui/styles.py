@@ -31,6 +31,14 @@ QComboBox::down-arrow {
     width: 0; height: 0; border-left: 4px solid transparent; border-right: 4px solid transparent;
     border-top: 5px solid #7F94A0; margin-right: 6px;
 }
+QSpinBox {
+    background: #0D161C; border: 1px solid #24404F; border-radius: 6px;
+    padding: 2px 6px; color: #E6E2D6; min-height: 22px;
+    selection-background-color: #1F4E5A;
+}
+QSpinBox:hover { border-color: #356072; }
+QSpinBox:focus { border-color: #3FB6A8; }
+QSpinBox:disabled { color: #566A74; border-color: #1B2C37; background: #13202A; }
 QComboBox QAbstractItemView {
     background: #14212B; color: #E6E2D6; border: 1px solid #2A4A5A;
     selection-background-color: #1F4E5A; selection-color: #F2EFE6; outline: none; padding: 4px;
@@ -80,9 +88,14 @@ QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: trans
 """
 
 # 悬浮字幕条
-# 字幕条颜色预设（参考音乐软件歌词配色：白 / 暖黄 / 琥珀橙 / 天蓝 / 草绿 / 浅紫 / 薄荷 / 柔粉）
+# 字幕条颜色预设：先放高对比度基础色（黑/白/红/蓝/绿/黄），再放音乐软件歌词风格的柔色
 OVERLAY_TEXT_COLORS: list[tuple[str, str]] = [
+    ("黑色", "#000000"),
     ("白色", "#FFFFFF"),
+    ("红色", "#FF3B30"),
+    ("蓝色", "#007AFF"),
+    ("绿色", "#34C759"),
+    ("黄色", "#FFD60A"),
     ("暖黄", "#FFD966"),
     ("琥珀橙", "#FFB74D"),
     ("天蓝", "#8AD7FF"),

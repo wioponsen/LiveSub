@@ -29,9 +29,11 @@ class OverlayBar(QWidget):
         self._hist: list[dict] = []   # 最近完成的条目：{"id","source","translation"}
         self._partial_text = ""        # 当前句（流式）原文
         self._partial_tr = ""          # 当前句（流式）译文
+        self._partial_lang = ""        # 当前句语言（用于按语言调整原文字号）
         self._partial_utt: int | None = None
         self._drag_offset: QPoint | None = None
         self._locked = bool(settings.get("overlay_locked", True))
+        self._src_rgba = "rgba(169, 186, 196, 1.000)"
         self._build_ui()
         self._apply_flags()
         self._apply_style()
@@ -169,12 +171,47 @@ class OverlayBar(QWidget):
         c = QColor(str(raw or fallback).strip())
         return c.name().upper() if c.isValid() else fallback.upper()
 
+    @staticmethod
+    def _rgba(hex_color: str, opacity: float) -> str:
+        """把 #RRGGBB 按文字不透明度转成 rgba(...) 字符串。"""
+        c = QColor(hex_color)
+        a = max(0.15, min(1.0, float(opacity)))
+        return f"rgba({c.red()}, {c.green()}, {c.blue()}, {a:.3f})"
+
+    CLOSE_LANG_SCALE = 1.22   # 原文/partial 等较小行：英拉字符 x-height 小，按比例放大
+    SOURCE_SCALE = 0.58       # 原文行相对主字号基础比例
+    PARTIAL_SCALE = 0.66      # 半句原文行相对主字号基础比例
+
+    @staticmethod
+    def _is_cjk_lang(lang: str) -> bool:
+        return str(lang or "").lower() in ("zh", "ja", "ko", "yue", "wuu")
+
+    @classmethod
+    def _src_font_size(cls, base: int, lang: str = "") -> int:
+        """原文行字号：CJK 保持原比例；英文/拉丁文字 x-height 小，适当放大。"""
+        fs = max(12, int(base * cls.SOURCE_SCALE))
+        if lang and not cls._is_cjk_lang(lang):
+            fs = max(12, int(round(fs * cls.CLOSE_LANG_SCALE)))
+        return fs
+
+    @classmethod
+    def _partial_font_size(cls, base: int, lang: str = "") -> int:
+        fs = max(13, int(base * cls.PARTIAL_SCALE))
+        if lang and not cls._is_cjk_lang(lang):
+            fs = max(13, int(round(fs * cls.CLOSE_LANG_SCALE)))
+        return fs
+
     def _apply_style(self) -> None:
         size = int(self.settings.get("overlay_font_size", 26))
         opacity = float(self.settings.get("overlay_opacity", 0.72))
-        alpha = int(max(0.15, min(1.0, opacity)) * 255)
+        # 背景不透明度允许 0（纯透明背景，只显示文字）
+        alpha = int(max(0.0, min(1.0, opacity)) * 255)
+        text_opacity = float(self.settings.get("overlay_text_opacity", 1.0))
         src_color = self._valid_color(self.settings.get("overlay_source_color", "#A9BAC4"), "#A9BAC4")
         tr_color = self._valid_color(self.settings.get("overlay_text_color", "#FFFFFF"), "#FFFFFF")
+        src_rgba = self._rgba(src_color, text_opacity)
+        tr_rgba = self._rgba(tr_color, text_opacity)
+        self._src_rgba = src_rgba
         # 记住更新前的底边位置：只改样式（如不透明度）时绝不能移动字幕位置
         anchor_bottom = self.y() + self.height() if self.isVisible() and self.height() > 0 else None
         anchor_center_x = self.x() + self.width() // 2 if self.isVisible() and self.width() > 0 else None
@@ -191,11 +228,11 @@ class OverlayBar(QWidget):
             """
         )
         self.setStyleSheet(OVERLAY_QSS + f"""
-            QLabel#ovSource {{ font-size: {max(12, int(size * 0.58))}px; color: {src_color}; }}
-            QLabel#ovTranslation {{ font-size: {size}px; color: {tr_color}; }}
-            QLabel#ovPartial {{ font-size: {max(13, int(size * 0.66))}px; color: {src_color}; }}
-            QLabel#ovPartialTr {{ font-size: {max(14, int(size * 0.74))}px; color: {tr_color}; }}
+            QLabel#ovTranslation {{ font-size: {size}px; color: {tr_rgba}; }}
+            QLabel#ovPartialTr {{ font-size: {max(14, int(size * 0.74))}px; color: {tr_rgba}; }}
         """)
+        # 原文/半句按语言自适应字号：中文等 CJK 用原比例，英文/拉丁文字 x-height 小适当放大
+        self._style_src_label(self._partial_label, self._partial_lang, src_rgba, is_partial=True)
         self._sync_toolbar()
         # 字形变化后高度会变：先复位固定高度，再按宽度重算（底边锚定 → 向上生长）
         self._reset_label_heights()
@@ -214,6 +251,17 @@ class OverlayBar(QWidget):
                 btn.blockSignals(True)
                 btn.setChecked(hex_color.upper() == cur)
                 btn.blockSignals(False)
+
+    def _style_src_label(self, lbl: QLabel, lang: str, src_rgba: str, is_partial: bool = False) -> None:
+        size = int(self.settings.get("overlay_font_size", 26))
+        fs = self._partial_font_size(size, lang) if is_partial else self._src_font_size(size, lang)
+        # 对象 QSS（由 OVERLAY_QSS 按 objectName 设置）优先级高于父级样式表；
+        # 这里用 setFont 设置字号（同时覆盖父级 QSS 的 font-size），颜色仍由 OBJECT QSS 负责，
+        # 但为了按文字不透明度上色，颜色写在 setStyleSheet 并保留 family/font-weight。
+        f = lbl.font()
+        f.setPixelSize(int(fs))
+        lbl.setFont(f)
+        lbl.setStyleSheet(f"color: {src_rgba};")
 
     def _reset_label_heights(self) -> None:
         for src_l, tr_l in self._lined:
@@ -266,7 +314,12 @@ class OverlayBar(QWidget):
                 lbl.setMaximumHeight(16777215)
 
     def _apply_size_hint_min(self) -> None:
-        hint = self.sizeHint()
+        # 用布局的最小建议尺寸而不是完整 sizeHint（解锁后工具栏一行可能比屏幕还宽，
+        # 若把 sizeHint 设为最小尺寸会把窗口撑出屏幕、触发 clamp 导致位置水平漂移）
+        hint = self.minimumSizeHint()
+        sw = self._screen_width()
+        if hint.width() > sw:
+            hint.setWidth(sw)
         self.setMinimumSize(hint)
 
     def _apply_geometry(self, anchor_bottom: int | None = None,
@@ -328,6 +381,7 @@ class OverlayBar(QWidget):
         if self._locked:
             flags |= Qt.WindowTransparentForInput
         visible = self.isVisible()
+        geo = self.geometry() if visible else None
         self.setWindowFlags(flags)
         # setWindowFlags 会隐藏窗口并清零状态；重新显示前先保证尺寸由布局控制
         self._apply_size_hint_min()
@@ -342,6 +396,9 @@ class OverlayBar(QWidget):
             self._grip.show()
         if visible:
             self.show()
+            if geo is not None:
+                # 恢复 setWindowFlags/show 之前的几何（宽度由随后的 _apply_geometry 按目标宽度修正）
+                self.setGeometry(geo)
 
     # ---- 工具栏动作 ---------------------------------------------------------
     def _step_font(self, delta: int) -> None:
@@ -398,14 +455,17 @@ class OverlayBar(QWidget):
             self._partial_tr = seg.translation
         else:
             src = seg.text or ""
-            if src == self._partial_text:
+            lang = seg.language or ""
+            if src == self._partial_text and lang == self._partial_lang:
                 return
             self._partial_text = src
+            self._partial_lang = lang
         self._render()
 
     def _clear_partial(self) -> None:
         self._partial_text = ""
         self._partial_tr = ""
+        self._partial_lang = ""
         self._partial_utt = None
 
     def push_final(self, seg: SubtitleSegment) -> None:
@@ -414,7 +474,8 @@ class OverlayBar(QWidget):
         src = seg.text or ""
         tr = seg.translation or ""
         # 原文始终保存，「是否显示原文」在渲染时决定 → 运行中切换即时生效
-        self._hist.append({"id": seg.seg_id or id(seg), "source": src, "translation": tr})
+        self._hist.append({"id": seg.seg_id or id(seg), "source": src, "translation": tr,
+                           "language": seg.language or ""})
         n = max(1, int(self.settings.get("overlay_lines", 2)))
         self._hist = self._hist[-n:]
         self._render()
@@ -447,17 +508,20 @@ class OverlayBar(QWidget):
                     src = ""
                 src_l.setText(src)
                 src_l.setVisible(bool(src))
+                self._style_src_label(src_l, h.get("language", ""), self._src_rgba)
                 tr_l.setText(tr)
                 tr_l.setVisible(bool(tr))
             else:
                 src_l.setText("")
                 src_l.setVisible(False)
+                self._style_src_label(src_l, "", self._src_rgba)
                 tr_l.setText("")
                 tr_l.setVisible(False)
         has_history = bool(hist)
         self._status_hint.setVisible(not has_history and not self._partial_text and not self._partial_tr)
         self._partial_label.setText(self._partial_text)
         self._partial_label.setVisible(bool(self._partial_text))
+        self._style_src_label(self._partial_label, self._partial_lang, self._src_rgba, is_partial=True)
         self._partial_tr_label.setText(self._partial_tr)
         self._partial_tr_label.setVisible(bool(self._partial_tr))
         # 处于隐藏状态的行先复位高度约束（否则旧固定高度会残留）

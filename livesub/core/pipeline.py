@@ -268,7 +268,13 @@ class Pipeline:
         self._jobs: list[tuple] = []                 # final 任务（FIFO）
         self._partial_jobs: dict[int, tuple] = {}     # utt_id -> 最新 partial 任务
         self._jobs_cv = threading.Condition()
-        self._tr_q: "queue.Queue[dict]" = queue.Queue()
+        # 翻译任务：final 按 FIFO 排队（不丢）；partial 只保留每个语音段最新一条
+        self._tr_finals: list[dict] = []
+        self._tr_partials: dict[int, dict] = {}      # utt_id -> 最新 partial 翻译任务
+        self._tr_cv = threading.Condition()
+        self._tr_seq = 0                              # partial 任务版本号（后入队更大）
+        self._tr_partial_seq: dict[int, int] = {}     # utt_id -> 已推送/入队的最新 partial 版本
+        self._tr_emitted_seq: dict[int, int] = {}     # utt_id -> 已推给界面的 partial 译文版本
         self._workers: list[threading.Thread] = []
         self._sources = AudioSources()
         self._segmenter: _Segmenter | None = None
@@ -315,6 +321,18 @@ class Pipeline:
         # 实时读取：运行中切换「实时翻译」开关立即生效
         return bool(self.settings.get("translation_enabled", True))
 
+    def _translator_needed(self) -> bool:
+        """是否需要加载翻译模型：开启翻译，且不是「指定源语言 == 目标语言」（同语种无需模型）。"""
+        if not self._translation_enabled:
+            return False
+        src_override = config.SOURCE_LANGUAGES.get(self.settings.get("source_lang", "自动检测"))
+        tgt_code = config.TARGET_LANGUAGES.get(
+            self.settings.get("target_lang", "中文（简体）"), ("zho_Hans", "zh")
+        )[0]
+        if src_override and config.WHISPER_TO_NLLB.get(src_override, "eng_Latn") == tgt_code:
+            return False
+        return True
+
     def _ensure_translator_started(self) -> None:
         """按需启动翻译模型加载线程（启动时已开启翻译，或运行中打开翻译开关）。"""
         with self._translator_lock:
@@ -340,6 +358,12 @@ class Pipeline:
         self._workers = []
         self._translator_started = False
         self._translator_failed = False
+        with self._tr_cv:
+            self._tr_finals.clear()
+            self._tr_partials.clear()
+            self._tr_partial_seq.clear()
+            self._tr_emitted_seq.clear()
+            self._tr_seq = 0
         # 时间基准 _t0 在采集真正启动时设置（见 _init_and_run），这样字幕时间轴 =
         # 录音/音频时间轴（t=0 = 开始采集），模型加载耗时不会算进时间戳
         self._t0 = 0.0
@@ -357,7 +381,9 @@ class Pipeline:
         self._translator_ready_evt.clear()
         self._translator_ready = False
         self._translator_load_error = ""
-        self._need_translator = bool(self._translation_enabled)
+        self._cancelled.clear()
+        self._seg_to_utt.clear()
+        self._need_translator = self._translator_needed()
         with self._download_lock:
             self._download_trackers = []
         if self.store is not None:
@@ -407,6 +433,8 @@ class Pipeline:
                         return
                     if not self._translation_enabled:
                         break        # 等待期间用户关闭了实时翻译：不再等翻译模型
+                    if not self._translator_needed():
+                        break        # 等待期间改成同语种：不再需要翻译模型
                     if self._download_stop_evt.is_set() and self._download_cancelled:
                         raise DownloadCancelled("下载已中断")
                 if self._stop_evt.is_set():
@@ -414,7 +442,8 @@ class Pipeline:
                 if self._download_stop_evt.is_set() and self._download_cancelled:
                     raise DownloadCancelled("下载已中断")
                 # 等待结束（就绪事件已置位）：若模型加载失败且翻译仍开启 → 启动失败
-                if self._translator_failed and not self._translator_ready and self._translation_enabled:
+                if (self._translator_failed and not self._translator_ready
+                        and self._translation_enabled and self._translator_needed()):
                     detail = f"：{self._translator_load_error}" if self._translator_load_error else ""
                     raise RuntimeError(
                         f"翻译模型加载失败{detail}（可在顶部关闭「实时翻译」后仅使用语音识别，或检查网络/磁盘后重试）"
@@ -580,6 +609,10 @@ class Pipeline:
             self._stop_evt.set()
             self._ready_evt.set()
             self._translator_ready_evt.set()
+            with self._tr_cv:
+                self._tr_finals.clear()
+                self._tr_partials.clear()
+                self._tr_cv.notify_all()
             self._shutdown_download_waiters()
             self._sources.stop()
             if self._segmenter is not None:
@@ -613,7 +646,7 @@ class Pipeline:
             self._segmenter.stop()
         # 清掉未执行的 partial；已排队的 final 仍会处理完再退出（避免丢最后一句）
         self._drain_pending()
-        # 注意：不在这里清空 _tr_q，让翻译线程把已识别的句子翻完
+        # 注意：不在这里清空翻译任务，让翻译线程把已识别的句子翻完
         cur = threading.current_thread()
         for t in self._workers:
             if t is cur:
@@ -623,11 +656,12 @@ class Pipeline:
             except RuntimeError:
                 pass
         # 仍可能残留未处理的任务（例如翻译线程已超时）——清空
-        while True:
-            try:
-                self._tr_q.get_nowait()
-            except queue.Empty:
-                break
+        with self._tr_cv:
+            self._tr_finals.clear()
+            self._tr_partials.clear()
+            self._tr_partial_seq.clear()
+            self._tr_emitted_seq.clear()
+            self._tr_cv.notify_all()
         self._whisper.release()
         self._translator.release()
         self._finalize_recording()          # 关闭 WAV + 写会话元信息/字幕导出（在 end_session 之前）
@@ -662,8 +696,12 @@ class Pipeline:
             self._status("语音识别模型变更将在下次启动时生效")
         if old.get("device") != self.settings.get("device"):
             self._status("运行设备变更将在下次启动时生效")
-        # 运行中打开翻译：按需加载翻译模型，后续句子立即开始翻译（不额外显示状态文字）
-        if self._translation_enabled and not old.get("translation_enabled", True):
+        # 运行中打开翻译：按需加载翻译模型，后续句子立即开始翻译（不额外显示状态文字）；
+        # 启动时是同语种（未加载翻译模型），运行中改成需要翻译的语言组合时按需加载
+        if self._translation_enabled and (
+            not old.get("translation_enabled", True)
+            or (self._running and not self._translator_started and self._translator_needed())
+        ):
             self._ensure_translator_started()
 
     def _reconfigure_audio(self) -> None:
@@ -951,6 +989,38 @@ class Pipeline:
             self._status(text)
 
     # ---- 入队 / 调度 ------------------------------------------------------
+    def _enqueue_translate(self, task: dict) -> None:
+        """翻译任务入队：final 全部排队；partial 每个语音段只保留最新一条（旧的丢弃）。"""
+        with self._tr_cv:
+            utt_id = int(task["utt_id"])
+            if task.get("kind") == "final":
+                self._tr_partials.pop(utt_id, None)   # 最终句已到：未翻的 partial 作废
+                self._tr_finals.append(task)
+            else:
+                seq = int(task.get("seq", 0) or 0)
+                if seq > int(self._tr_partial_seq.get(utt_id, 0)):
+                    self._tr_partial_seq[utt_id] = seq
+                # dict 保持插入顺序：先 pop 再写，让更新的 partial 排到末尾（最新）
+                self._tr_partials.pop(utt_id, None)
+                self._tr_partials[utt_id] = task
+                if len(self._tr_partials) > 8:
+                    oldest = next(iter(self._tr_partials))
+                    self._tr_partials.pop(oldest, None)
+            self._tr_cv.notify()
+
+    def _next_translate_task(self) -> dict | None:
+        """取下一个翻译任务：final 优先且按顺序；否则取最近入队的 partial。"""
+        with self._tr_cv:
+            while True:
+                if self._tr_finals:
+                    return self._tr_finals.pop(0)
+                if self._tr_partials:
+                    key = next(reversed(self._tr_partials))
+                    return self._tr_partials.pop(key)
+                if self._stop_evt.is_set():
+                    return None
+                self._tr_cv.wait(timeout=0.2)
+
     def _enqueue_asr(self, kind: str, utt_id: int, source: str, t_start: float, t_end: float,
                      audio: np.ndarray, is_final: bool) -> None:
         job = (kind, utt_id, source, t_start, t_end, audio, is_final)
@@ -992,6 +1062,45 @@ class Pipeline:
         with self._jobs_cv:
             self._partial_jobs.clear()
             self._jobs_cv.notify_all()
+
+    @staticmethod
+    def _needs_translation(text: str, src_code: str, tgt_code: str) -> bool:
+        """是否需要调用 NLLB 翻译。
+
+        跳过「不必要」的翻译：空文本；源语言与目标语言相同（指定源语言与目标语言一致，
+        或自动检测出的语言与目标语言一致）；纯符号/数字（没有可翻译的字母文字）。
+        跳过时由 _apply_skipped_translation 把原文作为译文补齐，该显示的字幕不会少。
+        """
+        if not (text or "").strip():
+            return False
+        if src_code == tgt_code:
+            return False
+        if not any(ch.isalpha() for ch in text):
+            # 纯数字/标点等：无可翻译的字母文字，跳过模型（原文照样显示）
+            return False
+        return True
+
+    def _apply_skipped_translation(self, seg: SubtitleSegment) -> None:
+        """跳过翻译的任务：不调用 NLLB，直接把原文作为译文补齐界面/数据库/录音字幕。
+
+        该显示的字幕一条不少：final 回填数据库并推 _on_final（译文=原文），
+        partial 有译文才推 _on_partial。
+        """
+        seg.translation = seg.text
+        if seg.is_final:
+            if seg.seg_id and self.store is not None:
+                try:
+                    self.store.update_segment_translation(seg.seg_id, seg.translation)
+                except Exception as exc:
+                    log.warning("译文回填失败：%s", exc)
+            if self._record_dir is not None:
+                self._refresh_record_subtitles()
+            self._notify(self.cb._on_final, seg)
+        else:
+            with self._jobs_cv:
+                if (seg.extra or {}).get("utt_id") in self._cancelled:
+                    return
+            self._notify(self.cb._on_partial, seg)
 
     def _asr_worker(self) -> None:
         while True:
@@ -1065,7 +1174,7 @@ class Pipeline:
                 ))
                 # ② 翻译在后台继续，翻译完成后再推一次带译文的 final
                 if self._translation_enabled:
-                    self._tr_q.put({
+                    self._enqueue_translate({
                         "kind": kind, "utt_id": utt_id, "seg": seg,
                         "src_lang": res.language or (src_lang or "en"),
                         "tgt_code": tgt_code, "tgt_disp": tgt_disp,
@@ -1081,29 +1190,22 @@ class Pipeline:
                     session_id=seg.session_id, extra=dict(seg.extra),
                 ))
                 if self._translation_enabled:
-                    tr_task = {
+                    # 部分结果只看最新：同一语音段旧任务被新任务直接覆盖
+                    with self._tr_cv:
+                        self._tr_seq += 1
+                        seq = self._tr_seq
+                    self._enqueue_translate({
                         "kind": kind, "utt_id": utt_id, "seg": seg,
                         "src_lang": res.language or (src_lang or "en"),
                         "tgt_code": tgt_code, "tgt_disp": tgt_disp,
-                    }
-                    # 部分结果只看最新：清掉堆积的旧的翻译任务
-                    try:
-                        while True:
-                            old = self._tr_q.get_nowait()
-                            if old.get("kind") == "final":
-                                self._tr_q.put_nowait(old)
-                    except queue.Empty:
-                        pass
-                    self._tr_q.put(tr_task)
+                        "seq": seq,
+                    })
 
     def _translate_worker(self) -> None:
         while True:
-            try:
-                task = self._tr_q.get(timeout=0.2)
-            except queue.Empty:
-                if self._stop_evt.is_set():
-                    break
-                continue
+            task = self._next_translate_task()
+            if task is None:
+                break
             if self._stop_evt.is_set() and task.get("kind") != "final":
                 continue
             if task.get("kind") == "partial":
@@ -1111,6 +1213,31 @@ class Pipeline:
                     if task.get("utt_id") in self._cancelled:
                         continue  # 最终结果已出，别再推旧的 partial
             seg: SubtitleSegment = task["seg"]
+            if not self._translation_enabled:
+                continue  # 翻译已被关闭，丢弃未处理任务（原文已显示）
+
+            code = self._nllb_src(task["src_lang"])
+            tgt_code = task["tgt_code"]
+            if not self._needs_translation(seg.text, code, tgt_code):
+                if not self._translation_enabled:
+                    continue
+                if task.get("kind") == "partial":
+                    utt_id = task.get("utt_id")
+                    seq = int(task.get("seq", 0) or 0)
+                    with self._jobs_cv:
+                        if utt_id in self._cancelled:
+                            continue
+                    with self._tr_cv:
+                        if utt_id is not None:
+                            uid = int(utt_id)
+                            if seq < int(self._tr_partial_seq.get(uid, 0)):
+                                continue  # 已有更新一版 partial 入队，旧的不再推送
+                            if seq < int(self._tr_emitted_seq.get(uid, 0)):
+                                continue
+                            self._tr_emitted_seq[uid] = seq
+                self._apply_skipped_translation(seg)
+                continue
+
             # 运行中刚打开翻译开关：模型可能还在加载，等它就绪再翻译
             waited = 0.0
             while (not self._translator.loaded and not self._stop_evt.is_set()
@@ -1122,13 +1249,27 @@ class Pipeline:
                 continue  # 翻译已被关闭，丢弃未处理任务（原文已显示）
             try:
                 if self._translator.loaded:
-                    code = self._nllb_src(task["src_lang"])
-                    out = self._translator.translate(seg.text, code, task["tgt_code"])
+                    out = self._translator.translate(seg.text, code, tgt_code)
                 else:
                     out = ""
             except Exception as exc:
                 log.warning("翻译异常：%s", exc)
                 out = ""
+            # 部分结果翻译慢：翻完发现该语音段已出 final（或已有更新的 partial 结果/译文
+            # 推到界面）时，迟到的旧 partial 译文不再推给界面，避免字幕回跳 / 重复。
+            if task.get("kind") == "partial":
+                utt_id = task.get("utt_id")
+                seq = int(task.get("seq", 0) or 0)
+                with self._jobs_cv:
+                    if utt_id in self._cancelled:
+                        continue
+                with self._tr_cv:
+                    if utt_id is not None:
+                        uid = int(utt_id)
+                        if seq < int(self._tr_emitted_seq.get(uid, 0)):
+                            continue   # 界面已有更新版本的 partial 译文
+                        if seq < int(self._tr_partial_seq.get(uid, 0)):
+                            continue   # 已有更新一版 partial 入队/推送
             seg.translation = out or ""
             if not self._translation_enabled:
                 continue  # 翻译过程中被关闭：不把译文/带译文的 final 推给界面
@@ -1145,16 +1286,21 @@ class Pipeline:
             else:
                 # 部分结果译文：仅在译文变化（或首次拿到译文）时再推一次
                 if seg.translation:
+                    utt_id = task.get("utt_id")
                     with self._jobs_cv:
-                        if task.get("utt_id") in self._cancelled:
+                        if utt_id in self._cancelled:
                             continue  # 该语音段已出最终结果，丢弃迟到的部分译文
+                    with self._tr_cv:
+                        seq = int(task.get("seq", 0) or 0)
+                        if utt_id is not None:
+                            if seq < int(self._tr_emitted_seq.get(int(utt_id), 0)):
+                                continue
+                            self._tr_emitted_seq[int(utt_id)] = seq
                     self._notify(self.cb._on_partial, seg)
 
     def _nllb_src(self, whisper_lang: str) -> str:
         from ..translate.nllb import source_code_for
 
         src_override, _, _ = self._translate_settings
-        if src_override:
-            override_lang = config.SOURCE_LANGUAGES.get(src_override)
-            return config.WHISPER_TO_NLLB.get(override_lang or "en", "eng_Latn")
-        return source_code_for(whisper_lang)
+        # src_override 是 Whisper 语言码（如 "zh"），直接映射到 NLLB 语言码
+        return source_code_for(src_override or whisper_lang or "en")

@@ -1,4 +1,4 @@
 """LocalLiveSub — 本地 AI 实时字幕 / 实时翻译应用。"""
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 __app_name__ = "LocalLiveSub"

@@ -63,7 +63,7 @@ def main() -> int:
         try:
             import ctypes
 
-            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("LocalLiveSub.Desktop.0.3")
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("LocalLiveSub.Desktop.0.4")
         except Exception:
             pass
 

@@ -376,7 +376,8 @@ DEFAULT_SETTINGS: dict = {
     "device": "auto",                # auto | cuda | cpu
     "beam_size": 3,                  # 最终结果 beam
     "overlay_font_size": 26,
-    "overlay_opacity": 0.72,
+    "overlay_opacity": 0.72,           # 字幕条背景不透明度
+    "overlay_text_opacity": 1.0,       # 字幕条文字不透明度（默认 100%，保证可读性）
     "overlay_lines": 2,              # 字幕条显示最近几行（不含当前部分结果）
     "overlay_show_source": True,     # 字幕条是否显示原文
     "overlay_locked": True,          # 字幕条锁定（锁定=点击穿透、不可拖动；解锁后可拖动位置）
